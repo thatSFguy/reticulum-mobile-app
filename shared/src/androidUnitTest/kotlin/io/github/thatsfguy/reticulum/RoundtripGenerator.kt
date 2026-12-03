@@ -66,6 +66,8 @@ class RoundtripGenerator {
             appData = appData,
             ratchetPub = alice.ratchetPubKey,
             nowSeconds = 1_700_000_000L,
+            // SPEC §4.7: RNS 1.6.2 rejects an unstamped announce.
+            stampTrailer = announceStampTrailer(alice, aliceDest),
         )
         assertContentEquals(aliceDest, announceDestHash)
         assertTrue(hasRatchet)
@@ -132,6 +134,8 @@ class RoundtripGenerator {
             appData = bobAppData,
             ratchetPub = bob.ratchetPubKey,
             nowSeconds = 1_700_000_001L,
+            // SPEC §4.7: RNS 1.6.2 rejects an unstamped announce.
+            stampTrailer = announceStampTrailer(bob, bobDest),
         )
         assertContentEquals(bobDest, bobAnnounceDest)
         assertTrue(bobHasRatchet)
@@ -400,5 +404,19 @@ class RoundtripGenerator {
             '\t' -> append("\\t")
             else -> if (c.code < 0x20) append(String.format("\\u%04x", c.code)) else append(c)
         }
+    }
+
+    /** The §4.7 trailer upstream RNS 1.6.2 requires on every announce. */
+    private suspend fun announceStampTrailer(identity: Identity, destHash: ByteArray): ByteArray {
+        val crypto = TestVectors.crypto
+        val stamps = io.github.thatsfguy.reticulum.crypto.Stamps
+        val material = stamps.announceMaterial(
+            destHash, identity.publicKey,
+            io.github.thatsfguy.reticulum.crypto.computeNameHash(crypto, "lxmf.delivery"),
+        )
+        return stamps.announceTrailer(
+            stamps.generate(material, stamps.DESTINATION_VALUE, crypto = crypto),
+            stamps.LXMF_DELIVERY_LINK_COST,
+        )
     }
 }
