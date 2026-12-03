@@ -22,13 +22,21 @@
         "https://raw.githubusercontent.com/thatSFguy/reticulum-mobile-app/master/iosApp/screenshots/nomad%20browser.png",
         "https://raw.githubusercontent.com/thatSFguy/reticulum-mobile-app/master/iosApp/screenshots/graph.png"
       ],
-      "version": "1.0.118",
-      "versionDate": "2026-11-09",
-      "versionDescription": "See the GitHub release notes for ios-v1.0.118.",
-      "downloadURL": "https://github.com/thatSFguy/reticulum-mobile-app/releases/download/ios-v1.0.118/Reticulum-iOS-1.0.118-unsigned.ipa",
-      "size": 4078268,
+      "version": "1.0.119",
+      "versionDate": "2026-12-03",
+      "versionDescription": "See the GitHub release notes for ios-v1.0.119.",
+      "downloadURL": "https://github.com/thatSFguy/reticulum-mobile-app/releases/download/ios-v1.0.119/Reticulum-iOS-1.0.119-unsigned.ipa",
+      "size": 4128040,
       "minOSVersion": "17.0",
       "versions": [
+        {
+          "version": "1.0.119",
+          "date": "2026-12-03",
+          "localizedDescription": "See the GitHub release notes for ios-v1.0.119.",
+          "downloadURL": "https://github.com/thatSFguy/reticulum-mobile-app/releases/download/ios-v1.0.119/Reticulum-iOS-1.0.119-unsigned.ipa",
+          "size": 4128040,
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.0.118",
           "date": "2026-11-09",
