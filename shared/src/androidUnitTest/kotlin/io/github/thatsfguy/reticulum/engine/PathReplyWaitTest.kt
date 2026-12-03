@@ -9,8 +9,8 @@ import io.github.thatsfguy.reticulum.crypto.Identity
 import io.github.thatsfguy.reticulum.protocol.DEST_SINGLE
 import io.github.thatsfguy.reticulum.protocol.HEADER_2
 import io.github.thatsfguy.reticulum.protocol.PACKET_ANNOUNCE
-import io.github.thatsfguy.reticulum.protocol.LINK_MAX_ATTEMPTS
 import io.github.thatsfguy.reticulum.protocol.PACKET_DATA
+import io.github.thatsfguy.reticulum.protocol.DEST_PLAIN
 import io.github.thatsfguy.reticulum.protocol.PACKET_LINKREQ
 import io.github.thatsfguy.reticulum.protocol.Packet
 import io.github.thatsfguy.reticulum.protocol.TRANSPORT_TRANSPORT
@@ -45,16 +45,26 @@ class PathReplyWaitTest {
 
     private suspend fun newIdentity() = Identity(TestVectors.crypto).also { it.generate() }
 
-    private inner class Fixture(scope: TestScope, val peer: Identity) {
+    private inner class Fixture(
+        scope: TestScope,
+        val peer: Identity,
+        /** Let the engine clock follow virtual time (path-request debounce). */
+        clockFollowsScheduler: Boolean = false,
+    ) {
         val destRepo = InMemoryDestRepo()
+        val msgRepo = InMemoryMsgRepo()
         val transport = RecordingTransport()
         val engine = ReticulumEngine(
             crypto = TestVectors.crypto,
             identityRepo = InMemoryIdentityRepo(),
             destinationRepo = destRepo,
-            messageRepo = InMemoryMsgRepo(),
+            messageRepo = msgRepo,
             scope = scope,
-            nowMs = { 1_700_000_000_000L },
+            nowMs = if (clockFollowsScheduler) {
+                { 1_700_000_000_000L + scope.testScheduler.currentTime }
+            } else {
+                { 1_700_000_000_000L }
+            },
             displayNameProvider = { "Test" },
             // stamp work on the virtual clock, not wall time (SPEC §6.1.1 / §7.1)
             computeDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(scope.testScheduler),
@@ -76,6 +86,10 @@ class PathReplyWaitTest {
 
         fun linkRequests(): List<Packet> = transport.sent.mapNotNull { parsePacket(it) }
             .filter { it.packetType == PACKET_LINKREQ }
+
+        /** Stamped path requests (SPEC §7.1: PLAIN DATA, 64-byte body). */
+        fun pathRequests(): List<Packet> = transport.sent.mapNotNull { parsePacket(it) }
+            .filter { it.packetType == PACKET_DATA && it.destType == DEST_PLAIN }
     }
 
     private suspend fun TestScope.finish(f: Fixture) {
@@ -195,8 +209,8 @@ class PathReplyWaitTest {
         finish(f)
     }
 
-    private suspend fun TestScope.messageFixture(): Pair<Fixture, String> {
-        val f = Fixture(this, newIdentity())
+    private suspend fun TestScope.messageFixture(clockFollowsScheduler: Boolean = false): Pair<Fixture, String> {
+        val f = Fixture(this, newIdentity(), clockFollowsScheduler)
         f.engine.attach(f.transport, ReticulumEngine.TransportKind.Tcp)
         val (hash, stale) = f.announce(f.peer, hops = 4, nextHop = staleHop)
         f.transport.inject(stale)
@@ -224,7 +238,9 @@ class PathReplyWaitTest {
         val (f, hash) = messageFixture()
 
         async { f.engine.sendMessage(hash, "hello") }
-        testScheduler.advanceTimeBy(PATH_REPLY_WAIT_TCP_MS + 100L)
+        // An LXMF send waits LXMRouter.PATH_REQUEST_WAIT for the path
+        // (SPEC §7.1); no jitter on TCP, where one MTU takes 0.4 ms.
+        testScheduler.advanceTimeBy((LxmfRetrySchedule.PATH_REQUEST_WAIT_S * 1000).toLong() + 100L)
         testScheduler.runCurrent()
         assertContentEquals(staleHop, f.linkRequests().single().transportId)
 
@@ -246,11 +262,11 @@ class PathReplyWaitTest {
         // Run the link attempts out, then learn a route just before the
         // fallback packs its packet.
         var guard = 0
-        while (f.linkRequests().size < LINK_MAX_ATTEMPTS && guard++ < 2_000) {
+        while (f.linkRequests().size < (LxmfRetrySchedule.MAX_DELIVERY_ATTEMPTS - 1) && guard++ < 2_000) {
             testScheduler.advanceTimeBy(1_000L)
             testScheduler.runCurrent()
         }
-        assertEquals(LINK_MAX_ATTEMPTS, f.linkRequests().size)
+        assertEquals((LxmfRetrySchedule.MAX_DELIVERY_ATTEMPTS - 1), f.linkRequests().size)
         f.transport.inject(f.announce(f.peer, hops = 2, nextHop = freshHop).second)
         testScheduler.runCurrent()
         testScheduler.advanceTimeBy(3L * 60_000L)
@@ -260,6 +276,51 @@ class PathReplyWaitTest {
             .filter { it.packetType == PACKET_DATA && it.destHash.toHex() == hash }
         assertTrue(data.isNotEmpty(), "expected the opportunistic send")
         assertContentEquals(freshHop, data.first().transportId)
+        finish(f)
+    }
+
+    @Test fun `opportunistic retries follow the LXMF schedule`() = runTest {
+        // SPEC §7.1 / flows/lxmf-outbound-retry.md OPPORTUNISTIC, fast
+        // path (TCP, rtt ≈ 6 s, limit 5, wait 10 s, no jitter): send,
+        // send, rediscover (path?, wait up to 7 s), send, send, send,
+        // then FAILED one wait after the last send. Six actions, five
+        // sends, one path request.
+        val (f, hash) = messageFixture(clockFollowsScheduler = true)
+        val msgId = async { f.engine.sendMessage(hash, "hello") }
+        fun dataSent() = f.transport.sent.mapNotNull { parsePacket(it) }
+            .count { it.packetType == PACKET_DATA && it.destHash.toHex() == hash }
+
+        var guard = 0
+        while (dataSent() == 0 && guard++ < 2_000) {
+            testScheduler.advanceTimeBy(500L); testScheduler.runCurrent()
+        }
+        assertEquals(1, dataSent())
+        val t0 = testScheduler.currentTime
+        val pathRequestsAtT0 = f.pathRequests().size
+        val sendTimes = mutableListOf(0L)
+        while (testScheduler.currentTime - t0 < 120_000L) {
+            testScheduler.advanceTimeBy(100L); testScheduler.runCurrent()
+            if (dataSent() > sendTimes.size) sendTimes += testScheduler.currentTime - t0
+        }
+        // ±100 ms sampling.
+        val expected = listOf(0L, 10_000L, 27_000L, 37_000L, 47_000L)
+        assertEquals(expected.size, sendTimes.size, "sends at $sendTimes")
+        expected.zip(sendTimes).forEach { (e, a) -> assertTrue(a in e..e + 100L, "sends at $sendTimes") }
+        assertEquals(pathRequestsAtT0 + 1, f.pathRequests().size, "one rediscovery path request")
+        assertEquals("failed", f.msgRepo.getById(msgId.await())?.state)
+        finish(f)
+    }
+
+    @Test fun `LXMF path requests are debounced per destination`() = runTest {
+        // LXMRouter.request_path: TCP-only, so the window is
+        // max(PATH_REQUEST_WAIT, medium_path_timeout) = 7 s. Two sends a
+        // second apart ask for the path once.
+        val (f, hash) = messageFixture(clockFollowsScheduler = true)
+        async { f.engine.sendMessage(hash, "one") }
+        testScheduler.advanceTimeBy(1_000L); testScheduler.runCurrent()
+        async { f.engine.sendMessage(hash, "two") }
+        testScheduler.advanceTimeBy(1_000L); testScheduler.runCurrent()
+        assertEquals(1, f.pathRequests().size)
         finish(f)
     }
 

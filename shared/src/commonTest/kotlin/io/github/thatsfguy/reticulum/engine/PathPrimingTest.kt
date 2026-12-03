@@ -252,14 +252,6 @@ class PathPrimingTest {
         assertEquals(DEFAULT_PATH_SETTLE_MS, pathSettleMsFor(anyRfAttached = false))
     }
 
-    @Test fun `msgBackoffScheduleFor first RF retry exceeds a slow-LoRa round trip`() {
-        val rf = io.github.thatsfguy.reticulum.protocol.msgBackoffScheduleFor(anyRfAttached = true)
-        // SF11/BW250 one-hop send + proof round trip runs ~5-6 s of
-        // airtime; the first retry must sit clearly above it or every
-        // message double-transmits by construction.
-        assertTrue(rf.first() >= 10_000L, "first RF retry ${rf.first()}ms is below a slow-LoRa round trip")
-        assertTrue(rf.toList() == rf.toList().sorted(), "backoff must be non-decreasing")
-    }
 
     @Test fun `awaitWithPathRequests returns at once without a path request when already known`() = runTest {
         var requests = 0
@@ -306,8 +298,4 @@ class PathPrimingTest {
         assertEquals("key", result)
     }
 
-    @Test fun `msgBackoffScheduleFor keeps webclient-era fast schedule when TCP-only`() {
-        val fast = io.github.thatsfguy.reticulum.protocol.msgBackoffScheduleFor(anyRfAttached = false)
-        assertContentEquals(longArrayOf(5_000, 15_000, 60_000), fast)
-    }
 }

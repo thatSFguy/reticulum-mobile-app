@@ -20,10 +20,6 @@ import io.github.thatsfguy.reticulum.lxmf.verifyMessageSignature
 import io.github.thatsfguy.reticulum.protocol.CTX_NONE
 import io.github.thatsfguy.reticulum.protocol.DEST_SINGLE
 import io.github.thatsfguy.reticulum.protocol.HEADER_1
-import io.github.thatsfguy.reticulum.protocol.LINK_MAX_ATTEMPTS
-import io.github.thatsfguy.reticulum.protocol.LINK_RETRY_INTERVAL_MS
-import io.github.thatsfguy.reticulum.protocol.MSG_MAX_ATTEMPTS
-import io.github.thatsfguy.reticulum.protocol.msgBackoffScheduleFor
 import io.github.thatsfguy.reticulum.protocol.PATH_STALE_MS
 import io.github.thatsfguy.reticulum.protocol.MTU
 import io.github.thatsfguy.reticulum.protocol.PACKET_ANNOUNCE
@@ -352,7 +348,7 @@ internal const val AUDIO_DROPPED_MARKER: String = "voice clip dropped — "
 /**
  * Link-establishment attempt budget for image-bearing sends.
  * Opportunistic fallback can't carry images (single-packet MTU),
- * so cycling through the full [LINK_MAX_ATTEMPTS]=5 budget at
+ * so cycling through the full 4-link budget (SPEC §7.1) at
  * ~45 s/attempt just makes the user wait ~4 min before discovering
  * the image won't go. 2 attempts ≈ 100 s (45 s + 10 s gap + 45 s)
  * gives a single retry to absorb a transient LoRa collision while
@@ -793,6 +789,12 @@ class ReticulumEngine(
      *  §6.1.1). Off the UI thread in production; virtual-time tests pass
      *  their test dispatcher so the work and its 15 s timeout share a clock. */
     private val computeDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Default,
+    /** The RNode radio settings, for the LoRa on-air bitrate that scales
+     *  LXMF retry timing (SPEC §7.1, [LxmfRetrySchedule]). Null means the
+     *  [io.github.thatsfguy.reticulum.platform.RadioConfig] defaults. */
+    private val radioConfigProvider: () -> io.github.thatsfguy.reticulum.platform.RadioConfig? = { null },
+    /** Uniform [0, 1) source for retry jitter. Injectable for tests. */
+    private val jitterUnit: () -> Double = { kotlin.random.Random.nextDouble() },
     /** Optional Reticulum Relay Chat storage. When provided, the
      *  experimental [openRrcSession] path is available and RRC room
      *  history / hub state are persisted via [RrcPersistence]. Null in
@@ -2004,19 +2006,151 @@ class ReticulumEngine(
      * trip rnsd's default-on ingress control and silently park our
      * destination on remote transports.)
      */
-    private suspend fun refreshRouteBeforeLink(dest: StoredDestination): StoredDestination {
-        withTimeoutOrNull(pathReplyWaitMsFor(anyRfAttached())) {
+    private suspend fun refreshRouteBeforeLink(
+        dest: StoredDestination,
+        mode: PathRefresh = PathRefresh.NOMAD,
+    ): StoredDestination {
+        val send: Boolean
+        val waitMs: Long
+        when (mode) {
+            PathRefresh.NOMAD -> {
+                send = true
+                waitMs = pathReplyWaitMsFor(anyRfAttached())
+            }
+            PathRefresh.LXMF -> {
+                if (!claimLxmfPathRequest(dest.hash)) {
+                    _events.tryEmit(EngineEvent.Log(
+                        "path? ${dest.hash.take(16)}… not repeated within ${lxmfPathDebounceS().toLong()} s (LXMF debounce, §7.1)"
+                    ))
+                    return destinationRepo.get(dest.hash)?.takeIf { it.publicKey.size == 64 } ?: dest
+                }
+                send = true
+                waitMs = lxmfPathWaitMs()
+            }
+            PathRefresh.REDISCOVER -> {
+                // Upstream: unless a request is already pending, drop the
+                // path and ask again, bypassing the debounce but recording
+                // the time. Either way, wait for the path.
+                send = !lxmfPathRequestPending(dest.hash)
+                if (send) {
+                    recordLxmfPathRequest(dest.hash)
+                    dropPath(dest.hash)
+                }
+                waitMs = lxmfPathWaitMs()
+            }
+        }
+        withTimeoutOrNull(waitMs) {
             announceHeard
                 // Sent from onSubscription so a fast reply can't land
                 // before we are listening for it.
                 .onSubscription {
-                    runCatching { requestPath(dest.destHash) }
+                    if (send) runCatching { requestPath(dest.destHash) }
                         .onFailure { _events.tryEmit(EngineEvent.Log("path? failed: ${it.message}")) }
                 }
                 .filter { it == dest.hash }
                 .first()
         }
         return destinationRepo.get(dest.hash)?.takeIf { it.publicKey.size == 64 } ?: dest
+    }
+
+    /** How [refreshRouteBeforeLink] asks for a path. */
+    private enum class PathRefresh {
+        /** Nomad / propagation fetches: always ask, wait for the reply. */
+        NOMAD,
+        /** LXMF sends: LXMRouter.request_path's per-destination debounce. */
+        LXMF,
+        /** LXMF opportunistic rediscovery: drop the path and ask again. */
+        REDISCOVER,
+    }
+
+    // ---- LXMF retry timing (SPEC §7.1, flows/lxmf-outbound-retry.md) ----
+
+    /** On-air bitrate of a transport kind, as upstream's interface for
+     *  the same medium reports it. */
+    private fun bitrateOf(kind: TransportKind): Double = when (kind) {
+        TransportKind.Tcp -> LxmfRetrySchedule.TCP_BITRATE
+        TransportKind.KissTcp, TransportKind.AgnosticLora -> LxmfRetrySchedule.KISS_BITRATE
+        TransportKind.Ble, TransportKind.BtClassic, TransportKind.Usb -> LxmfRetrySchedule.loraBitrate(
+            radioConfigProvider() ?: io.github.thatsfguy.reticulum.platform.RadioConfig()
+        )
+    }
+
+    /** `Transport.lowest_interface_bitrate` over what is attached now. */
+    private fun lowestBitrate(): Double? =
+        transports.keys.map { bitrateOf(it) }.filter { it > 0 }.minOrNull()
+
+    /** `LXMRouter.destination_round_trip`: from the next-hop transport
+     *  when we know which one reaches [destHashHex], else the medium
+     *  path timeout (no path). */
+    private fun roundTripFor(destHashHex: String): Double {
+        val kind = destAffinity[destHashHex]?.kind?.takeIf { transports[it] != null }
+            ?: return LxmfRetrySchedule.mediumPathTimeoutS(lowestBitrate())
+        return LxmfRetrySchedule.roundTripS(bitrateOf(kind))
+    }
+
+    private fun lxmfPathDebounceS(): Double = LxmfRetrySchedule.pathRequestDebounceS(lowestBitrate())
+
+    /** `LXMRouter.path_request_wait` plus jitter, in ms. */
+    private fun lxmfPathWaitMs(): Long =
+        (LxmfRetrySchedule.pathWaitS(LxmfRetrySchedule.mediumPathTimeoutS(lowestBitrate()), jitterUnit()) * 1000).toLong()
+
+    private fun lxmfDeliveryWaitMs(roundTrip: Double): Long =
+        (LxmfRetrySchedule.deliveryWaitS(roundTrip, jitterUnit()) * 1000).toLong()
+
+    /** When LXMF last asked for each destination's path. */
+    private val lxmfPathRequestTimes = mutableMapOf<String, Long>()
+    private val lxmfPathRequestLock = Mutex()
+
+    /** `LXMRouter.request_path`'s gate: true (and recorded) unless a
+     *  request for [destHashHex] went out inside the debounce window. */
+    private suspend fun claimLxmfPathRequest(destHashHex: String): Boolean = lxmfPathRequestLock.withLock {
+        val now = nowMs()
+        val windowMs = (lxmfPathDebounceS() * 1000).toLong()
+        val last = lxmfPathRequestTimes[destHashHex]
+        if (last != null && now - last < windowMs) return@withLock false
+        lxmfPathRequestTimes.entries.removeAll { now - it.value >= windowMs }
+        lxmfPathRequestTimes[destHashHex] = now
+        true
+    }
+
+    private suspend fun recordLxmfPathRequest(destHashHex: String) =
+        lxmfPathRequestLock.withLock { lxmfPathRequestTimes[destHashHex] = nowMs() }
+
+    /** `LXMRouter.path_request_pending`: asked within `path_request_wait`. */
+    private suspend fun lxmfPathRequestPending(destHashHex: String): Boolean = lxmfPathRequestLock.withLock {
+        val last = lxmfPathRequestTimes[destHashHex] ?: return@withLock false
+        nowMs() - last < (LxmfRetrySchedule.pathWaitS(LxmfRetrySchedule.mediumPathTimeoutS(lowestBitrate()), 0.0) * 1000).toLong()
+    }
+
+    /**
+     * Our `Reticulum.drop_path`: forget what pins the current route so
+     * the path reply is adopted even if it repeats an announce we already
+     * saw (replay dedup) or has more hops (sticky shortest path). Same
+     * trade as [forgetRoutesLearnedBeforeHubMove], scoped to one
+     * destination and only on a rediscovery we chose to make.
+     */
+    private suspend fun dropPath(destHashHex: String) = inboundMutex.withLock {
+        bestPathSeenMs.remove(destHashHex)
+        seenAnnounceHashes.removeAll { it.startsWith("$destHashHex:") }
+    }
+
+    /**
+     * One message in flight at a time across slow paths
+     * (`LXMRouter.slow_path_held`, round trip > 10 s). Fair, so held
+     * messages go out in submission order. Held messages spend no
+     * attempts.
+     */
+    private val slowPathGate = Mutex()
+
+    /** A held slow-path slot. Released once: by [sendExistingMessage] when
+     *  the send concludes inline, or by the opportunistic retry loop it
+     *  was handed to. */
+    private inner class SlowPathTicket {
+        var handedOff = false
+        private var released = false
+        fun release() {
+            if (!released) { released = true; slowPathGate.unlock() }
+        }
     }
 
     /**
@@ -4081,6 +4215,48 @@ class ReticulumEngine(
         id: Identity,
         ourDest: ByteArray,
         imageBytes: ByteArray? = null,
+        fileAttachment: LxmfFileAttachment? = null,
+        audio: LxmfAudio? = null,
+    ): Long {
+        val roundTrip = roundTripFor(dest.hash)
+        if (!LxmfRetrySchedule.isSlow(roundTrip)) {
+            return sendExistingMessageNow(msgId, dest, content, title, id, ourDest, imageBytes, fileAttachment, audio, null)
+        }
+        suspend fun gated(): Long {
+            val ticket = SlowPathTicket()
+            try {
+                return sendExistingMessageNow(msgId, dest, content, title, id, ourDest, imageBytes, fileAttachment, audio, ticket)
+            } finally {
+                if (!ticket.handedOff) ticket.release()
+            }
+        }
+        if (slowPathGate.tryLock()) return gated()
+        // SPEC §7.1 / flows/lxmf-outbound-retry.md "Slow paths": another
+        // message is in flight on a slow path. Hold this one in the
+        // engine's scope (not the caller's, which may be a screen) and
+        // return; the row stays pending until its turn.
+        _events.tryEmit(EngineEvent.Log(
+            "msg #$msgId: held — one message at a time on slow paths (round trip ${roundTrip.toInt()} s)"
+        ))
+        scope.launch {
+            slowPathGate.lock()
+            runCatching { gated() }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                _events.tryEmit(EngineEvent.Log("msg #$msgId: held send threw: ${it.message}"))
+                messageRepo.updateState(msgId, state = "failed", lastAttempt = nowMs(), lastError = it.message ?: "send error")
+            }
+        }
+        return msgId
+    }
+
+    private suspend fun sendExistingMessageNow(
+        msgId: Long,
+        dest: io.github.thatsfguy.reticulum.store.StoredDestination,
+        content: String,
+        title: String,
+        id: Identity,
+        ourDest: ByteArray,
+        imageBytes: ByteArray? = null,
         /** Optional outbound file attachment — delivered over the link
          *  Resource path like [imageBytes], dropped on the opportunistic
          *  fallback. Mutually exclusive with [imageBytes] in v1. */
@@ -4089,6 +4265,8 @@ class ReticulumEngine(
          *  path like [fileAttachment], dropped on the opportunistic
          *  fallback. */
         audio: LxmfAudio? = null,
+        /** Held slow-path slot, or null on a fast path. */
+        slowPathTicket: SlowPathTicket?,
     ): Long {
         // v1.1.38 — relay-aware routing for replies. If this row is a
         // reply (replyToMessageId set) and the target arrived via a
@@ -4274,7 +4452,7 @@ class ReticulumEngine(
 
         // Path 2 — Opportunistic fallback. Original pre-v0.1.89 flow:
         // pack + Token-encrypt to recipient's pub key, broadcast as
-        // CTX_NONE DATA, run the existing MSG_MAX_ATTEMPTS retry loop.
+        // CTX_NONE DATA, run the §7.1 opportunistic retry loop.
         //
         // Refresh first, before anything is packed: the packet fixes its
         // next hop (SPEC §2.3) and the recipient's ratchet key, and the
@@ -4283,7 +4461,7 @@ class ReticulumEngine(
         // a destination whose path has aged out on the local rnsd
         // silently fails — the rnsd has nowhere to forward it.
         _events.tryEmit(EngineEvent.Log("msg #$msgId: requesting path to $destinationHash"))
-        dest = refreshRouteBeforeLink(dest)
+        dest = refreshRouteBeforeLink(dest, PathRefresh.LXMF)
 
         // SPEC §5.7 stamp — compute PoW if the recipient's announce
         // advertised a stamp_cost. Sideband 1.x defaults to dropping
@@ -4348,22 +4526,29 @@ class ReticulumEngine(
         // to the dedup hashlist and silently dropped. Verified 2026-05-03
         // by reading RNS 1.2.0 source after offline replay-decrypt
         // confirmed our outbound crypto was correct end-to-end.
-        val useHeader2 = dest.hopCount > 1 && dest.nextHop != null
-        val packet = buildPacket(
-            headerType = if (useHeader2) HEADER_2 else HEADER_1,
-            transportType = if (useHeader2) TRANSPORT_TRANSPORT else TRANSPORT_BROADCAST,
-            destType = DEST_SINGLE,
-            packetType = PACKET_DATA,
-            destHash = dest.destHash,
-            transportId = if (useHeader2) dest.nextHop else null,
-            context = CTX_NONE,
-            payload = token,
-        )
-        if (useHeader2) {
-            _events.tryEmit(EngineEvent.Log(
-                "  → using HEADER_2 (hops=${dest.hopCount}, transport_id=${dest.nextHop?.toHex()})"
-            ))
+        // The header is rebuilt from the newest route on every send (a
+        // rediscovery can move the next hop); the token, and so the
+        // packet hash the proof is matched on, stays the same — HEADER_2's
+        // transport_id is outside the hashable part (SPEC §2.3 / §6.5.3).
+        fun buildOpportunistic(route: io.github.thatsfguy.reticulum.store.StoredDestination): ByteArray {
+            val useHeader2 = route.hopCount > 1 && route.nextHop != null
+            if (useHeader2) {
+                _events.tryEmit(EngineEvent.Log(
+                    "  → using HEADER_2 (hops=${route.hopCount}, transport_id=${route.nextHop?.toHex()})"
+                ))
+            }
+            return buildPacket(
+                headerType = if (useHeader2) HEADER_2 else HEADER_1,
+                transportType = if (useHeader2) TRANSPORT_TRANSPORT else TRANSPORT_BROADCAST,
+                destType = DEST_SINGLE,
+                packetType = PACKET_DATA,
+                destHash = route.destHash,
+                transportId = if (useHeader2) route.nextHop else null,
+                context = CTX_NONE,
+                payload = token,
+            )
         }
+        val packet = buildOpportunistic(dest)
         // Pre-compute the FULL packet hash and store it as 64 hex
         // chars so the PROOF handler can both (a) match the inbound
         // proof's truncated 16-byte dest_hash via prefix lookup, AND
@@ -4398,55 +4583,95 @@ class ReticulumEngine(
         }
         messageRepo.updateState(msgId, state = "sent", attempts = 1, lastAttempt = nowMs())
         outgoingTruncHashHex?.let { _events.tryEmit(EngineEvent.Log("→ data $it (msg #$msgId)")) }
-        _events.tryEmit(EngineEvent.Log("msg #$msgId: awaiting proof (up to ${MSG_MAX_ATTEMPTS} attempts)"))
 
+        // SPEC §7.1 / flows/lxmf-outbound-retry.md, OPPORTUNISTIC branch
+        // (LXMF 1.3.2 process_outbound). Every "action" — a send or a
+        // rediscovery — counts. The wait after a send is max(10, rtt) +
+        // jitter; the attempt limit is 5, or max(3, round(50 / rtt)) on
+        // a slow path, recomputed at each schedule. On the third action,
+        // if the first two went out on a known path with no proof, drop
+        // the path and rediscover it. After limit + 1 actions the message
+        // fails once the last wait is over. A proof landing at any point,
+        // even after "failed", still marks it delivered (handlePacket).
+        slowPathTicket?.handedOff = true
         scope.launch {
             try {
-                for (attempt in 2..MSG_MAX_ATTEMPTS) {
-                    // Re-select the schedule at each delay: the pacing
-                    // must respect the slowest PHY attached NOW, not at
-                    // send time (BLE can attach mid-retry-loop).
-                    delay(msgBackoffScheduleFor(anyRfAttached())[attempt - 2])
+                var actions = 1
+                var roundTrip = roundTripFor(dest.hash)
+                var limit = LxmfRetrySchedule.attemptLimit(roundTrip)
+                var waitMs = lxmfDeliveryWaitMs(roundTrip)
+                var route = dest
+                _events.tryEmit(EngineEvent.Log(
+                    "msg #$msgId: awaiting proof (rtt ${roundTrip.toInt()} s, up to $limit attempts)"
+                ))
+                while (true) {
+                    // Wait out the schedule, ending early on delivery.
+                    // Counted in delay() steps, not against nowMs(), so a
+                    // wall-clock jump can't stretch or skip the wait.
+                    var remainingMs = waitMs
+                    while (remainingMs > 0) {
+                        val st = messageRepo.getById(msgId)?.state ?: return@launch
+                        if (st == "delivered") {
+                            _events.tryEmit(EngineEvent.Log("msg #$msgId: ✓ delivered"))
+                            return@launch
+                        }
+                        if (st == "failed") return@launch
+                        val step = minOf(1_000L, remainingMs)
+                        delay(step)
+                        remainingMs -= step
+                    }
                     val current = messageRepo.getById(msgId) ?: return@launch
                     if (current.state == "delivered") {
                         _events.tryEmit(EngineEvent.Log("msg #$msgId: ✓ delivered"))
                         return@launch
                     }
                     if (current.state == "failed") return@launch
-                    _events.tryEmit(EngineEvent.Log("msg #$msgId: retry $attempt/$MSG_MAX_ATTEMPTS (no proof yet)"))
+                    if (actions > limit) {
+                        messageRepo.updateState(msgId, state = "failed", lastError = "no proof after $actions attempts")
+                        _events.tryEmit(EngineEvent.Log("msg #$msgId: ✗ failed — no proof after $actions attempts"))
+                        return@launch
+                    }
                     if (!hasAnyTransport()) {
-                        // ALL transports detached between the initial send
-                        // and this retry. Surface explicitly — without
-                        // this the broadcast call is a silent no-op and
-                        // the message would stay on "sent" forever
-                        // instead of flipping to failed.
-                        _events.tryEmit(EngineEvent.Log("msg #$msgId: ✗ no transport at retry $attempt (all transports detached)"))
+                        // ALL transports detached since the last send.
+                        // Without this the send is a silent no-op and the
+                        // row would sit on "sent" forever.
+                        _events.tryEmit(EngineEvent.Log("msg #$msgId: ✗ no transport at attempt ${actions + 1} (all transports detached)"))
                         messageRepo.updateState(
                             msgId,
                             state = "failed",
                             lastAttempt = nowMs(),
-                            lastError = "no transport at retry $attempt",
+                            lastError = "no transport at attempt ${actions + 1}",
                         )
                         return@launch
                     }
-                    runCatching { sendToDestination(dest.hash, packet) }
-                        .onSuccess { messageRepo.updateState(msgId, attempts = attempt, lastAttempt = nowMs()) }
+                    actions++
+                    if (actions == 3) {
+                        _events.tryEmit(EngineEvent.Log("msg #$msgId: attempt $actions/$limit — no proof on this path, rediscovering it"))
+                        // Waits for the reply (cut short when it lands),
+                        // like upstream's awaiting_path wait.
+                        route = refreshRouteBeforeLink(route, PathRefresh.REDISCOVER)
+                        roundTrip = LxmfRetrySchedule.mediumPathTimeoutS(lowestBitrate())
+                        limit = LxmfRetrySchedule.attemptLimit(roundTrip)
+                        // The refresh above already waited for the reply.
+                        waitMs = 0L
+                        continue
+                    }
+                    route = destinationRepo.get(dest.hash)?.takeIf { it.publicKey.size == 64 } ?: route
+                    _events.tryEmit(EngineEvent.Log("msg #$msgId: retry $actions/$limit (no proof yet)"))
+                    runCatching { sendToDestination(dest.hash, buildOpportunistic(route)) }
+                        .onSuccess { messageRepo.updateState(msgId, attempts = actions, lastAttempt = nowMs()) }
                         .onFailure {
-                            _events.tryEmit(EngineEvent.Log("msg #$msgId: ✗ retry $attempt threw: ${it::class.simpleName}: ${it.message}"))
+                            _events.tryEmit(EngineEvent.Log("msg #$msgId: ✗ retry $actions threw: ${it::class.simpleName}: ${it.message}"))
                             messageRepo.updateState(msgId, lastError = it.message ?: "send error")
                         }
+                    roundTrip = roundTripFor(dest.hash)
+                    limit = LxmfRetrySchedule.attemptLimit(roundTrip)
+                    waitMs = lxmfDeliveryWaitMs(roundTrip)
                 }
-                // Final attempt complete — give the proof one more grace
-                // window before declaring failed. If a proof arrives in
-                // that window the PROOF handler flips state to delivered;
-                // we re-check before marking failed.
-                delay(msgBackoffScheduleFor(anyRfAttached()).last())
-                val finalState = messageRepo.getById(msgId)?.state
-                if (finalState != "delivered" && finalState != "failed") {
-                    messageRepo.updateState(msgId, state = "failed", lastError = "no proof after $MSG_MAX_ATTEMPTS attempts")
-                    _events.tryEmit(EngineEvent.Log("msg #$msgId: ✗ failed — no proof after $MSG_MAX_ATTEMPTS attempts"))
-                }
-            } catch (_: kotlinx.coroutines.CancellationException) {}
+            } catch (_: kotlinx.coroutines.CancellationException) {
+            } finally {
+                slowPathTicket?.release()
+            }
         }
         return msgId
     }
@@ -4644,7 +4869,17 @@ class ReticulumEngine(
         // the full 5-attempt budget because their opportunistic fallback
         // DOES deliver.
         val hasAttachment = imageBytes != null || fileAttachment != null || audio != null
-        val maxAttempts = if (hasAttachment) IMAGE_LINK_MAX_ATTEMPTS else LINK_MAX_ATTEMPTS
+        //
+        // SPEC §7.1 / flows/lxmf-outbound-retry.md DIRECT branch: upstream
+        // builds at most `limit − 1` links (4 on a fast path, 2 on a slow
+        // one with limit 3), waiting max(10, rtt) + jitter between them.
+        // It asks for the path before the first link, once more after a
+        // link that never came up, and again whenever an active link
+        // died, all through LXMRouter's debounce.
+        val linkLimit = LxmfRetrySchedule.attemptLimit(roundTripFor(dest.hash)) - 1
+        val maxAttempts = if (hasAttachment) minOf(IMAGE_LINK_MAX_ATTEMPTS, linkLimit) else linkLimit
+        var pathRetried = false
+        var linkDied = false
         for (attempt in 1..maxAttempts) {
             val reused = sessionsLock.withLock {
                 lxmfLinks[dest.hash]?.takeIf {
@@ -4667,7 +4902,10 @@ class ReticulumEngine(
                 if (attempt > 1) {
                     _events.tryEmit(EngineEvent.Log("msg #$msgId: link establish retry $attempt/$maxAttempts"))
                 }
-                establishLxmfLink(msgId, dest)
+                val refresh = attempt == 1 || linkDied || !pathRetried
+                if (attempt > 1 && !linkDied) pathRetried = true
+                linkDied = false
+                establishLxmfLink(msgId, dest, refreshPath = refresh)
             }
 
             if (session == null) {
@@ -4675,7 +4913,7 @@ class ReticulumEngine(
                 // path). Wait DELIVERY_RETRY_WAIT and try again unless
                 // we've exhausted the budget.
                 if (attempt < maxAttempts) {
-                    delay(LINK_RETRY_INTERVAL_MS)
+                    delay(lxmfDeliveryWaitMs(roundTripFor(dest.hash)))
                     continue
                 }
                 _events.tryEmit(EngineEvent.Log(
@@ -4753,14 +4991,19 @@ class ReticulumEngine(
             val stillActive =
                 session.link.state == io.github.thatsfguy.reticulum.link.LinkState.ACTIVE &&
                     linkKinds[session.link.linkId!!.toHex()]?.let { k -> transports[k] != null } == true
-            if (!stillActive) sessionsLock.withLock { lxmfLinks.remove(dest.hash) }
+            if (!stillActive) {
+                sessionsLock.withLock { lxmfLinks.remove(dest.hash) }
+                // An active link died: upstream asks for the path again.
+                linkDied = true
+            }
             if (attempt < maxAttempts) {
+                val waitMs = lxmfDeliveryWaitMs(roundTripFor(dest.hash))
                 _events.tryEmit(EngineEvent.Log(
                     "msg #$msgId: link DATA proof timeout (attempt $attempt/$maxAttempts) — " +
                         (if (stillActive) "retrying on the active link" else "re-establishing") +
-                        " in ${LINK_RETRY_INTERVAL_MS / 1000}s"
+                        " in ${waitMs / 1000}s"
                 ))
-                delay(LINK_RETRY_INTERVAL_MS)
+                delay(waitMs)
             } else {
                 _events.tryEmit(EngineEvent.Log(
                     "msg #$msgId: ✗ link DATA proof timeout after $maxAttempts attempts — falling back to opportunistic"
@@ -4781,6 +5024,8 @@ class ReticulumEngine(
     private suspend fun establishLxmfLink(
         msgId: Long,
         knownDest: io.github.thatsfguy.reticulum.store.StoredDestination,
+        /** Ask for the path first (through LXMRouter's debounce). */
+        refreshPath: Boolean,
     ): LinkSession? = runCatching {
         // Every attempt builds its LINKREQUEST from the newest route.
         // [knownDest] was read when the send began, so its next hop can
@@ -4792,8 +5037,8 @@ class ReticulumEngine(
         // directory does the pathing and the packet only burns ~1s of
         // airtime (or clogs the tunnel router's buffer-until-resolved
         // queue, since its PLAIN broadcast dest is never a directory id).
-        val dest = if (destAffinity[knownDest.hash]?.kind != TransportKind.AgnosticLora) {
-            refreshRouteBeforeLink(knownDest)
+        val dest = if (refreshPath && destAffinity[knownDest.hash]?.kind != TransportKind.AgnosticLora) {
+            refreshRouteBeforeLink(knownDest, PathRefresh.LXMF)
         } else {
             destinationRepo.get(knownDest.hash)?.takeIf { it.publicKey.size == 64 } ?: knownDest
         }

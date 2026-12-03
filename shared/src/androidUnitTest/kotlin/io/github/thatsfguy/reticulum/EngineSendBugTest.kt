@@ -118,7 +118,7 @@ class EngineSendBugTest {
         //
         // We deliberately do NOT advanceUntilIdle after attach — the full
         // send path includes tryDeliverOverLink which loops with
-        // LINK_RETRY_INTERVAL_MS+ delays summing past runTest's default
+        // RTT-scaled (SPEC §7.1) delays summing past runTest's default
         // 60s virtual-time budget (same coroutine-leak class as the
         // @Ignore'd sibling tests below). runCurrent() drives the drain
         // coroutine far enough that the row's state flips off "queued"
@@ -199,8 +199,8 @@ class EngineSendBugTest {
         // alive in the test scope, scheduled for ~5s from now.
         engine.detach()
 
-        // Advance virtual time past the first retry's MSG_BACKOFF_MS[0]
-        // (5000ms) plus the message-state-check delay so the retry
+        // Advance virtual time past the first retry wait
+        // (max(10 s, rtt), SPEC §7.1) so so the retry
         // coroutine actually runs its loop body. Then cancel the
         // log collector and drain again so runTest sees no
         // uncompleted children when it exits.

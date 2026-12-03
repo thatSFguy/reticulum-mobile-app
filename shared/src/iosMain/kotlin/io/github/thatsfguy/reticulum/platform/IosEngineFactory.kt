@@ -104,6 +104,17 @@ class IosEngineFactory(
         enforceStampsProvider = enforceStampsProvider,
         nomadPageCache = repositories.nomadPageCache,
         announceStampStore = UserDefaultsAnnounceStampStore(),
+        // Same keys and defaults as SettingsView's @AppStorage radio fields.
+        radioConfigProvider = {
+            val d = platform.Foundation.NSUserDefaults.standardUserDefaults
+            fun int(key: String, fallback: Long): Long =
+                if (d.objectForKey(key) != null) d.integerForKey(key) else fallback
+            RadioConfig(
+                bandwidthHz = int("radio.bandwidthHz", 250_000L),
+                spreadingFactor = int("radio.spreadingFactor", 10L).toInt(),
+                codingRate = int("radio.codingRate", 5L).toInt(),
+            )
+        },
         rrcRepo = repositories.rrc,
         attachmentStore = attachmentStore,
     )
