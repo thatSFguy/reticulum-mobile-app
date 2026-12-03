@@ -1,0 +1,3 @@
+• Works with Reticulum 1.6.2 and LXMF 1.3.2, which reject unstamped traffic by default. Announces, path requests and link requests now carry the required proof-of-work stamps, so updated transport nodes keep forwarding them. The announce stamp is computed once (a few seconds) and reused.
+• Message retries now follow LXMF 1.3.2's schedule: waits scale with the speed of the link the message goes out on, slow LoRa links get fewer, longer-spaced attempts and one message in flight at a time, and path requests are no longer repeated within a minute on slow radios.
+• Message stamps use the form LXMF 1.3.2 creates. Peers on LXMF 1.2 or older that enforce stamps will reject them.
