@@ -667,8 +667,22 @@ class Preferences(context: Context) {
         agnosticLoraUplink = _agnosticLoraUplink.value,
     )
 
+    /** SPEC §4.7 announce stamp, kept across restarts so the ~2^25-hash
+     *  search runs once per identity. Public data (every announce carries
+     *  it); the engine re-validates it against the current identity. */
+    val announceStampStore: io.github.thatsfguy.reticulum.store.AnnounceStampStore =
+        object : io.github.thatsfguy.reticulum.store.AnnounceStampStore {
+            override fun load(): ByteArray? = prefs.getString(KEY_ANNOUNCE_STAMP, null)
+                ?.takeIf { it.length == 28 && it.all { c -> c in "0123456789abcdef" } }
+                ?.chunked(2)?.map { it.toInt(16).toByte() }?.toByteArray()
+            override fun save(stamp: ByteArray) {
+                prefs.edit().putString(KEY_ANNOUNCE_STAMP, stamp.joinToString("") { "%02x".format(it) }).apply()
+            }
+        }
+
     companion object {
         private const val NAME = "reticulum_prefs"
+        private const val KEY_ANNOUNCE_STAMP = "announce_stamp"
         private const val KEY_DISPLAY_NAME = "display_name"
         private const val KEY_TCP_HOST = "tcp_host"
         private const val KEY_TCP_PORT = "tcp_port"

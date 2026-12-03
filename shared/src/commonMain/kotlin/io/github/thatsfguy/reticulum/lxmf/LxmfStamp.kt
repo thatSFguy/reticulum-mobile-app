@@ -251,8 +251,8 @@ object LxmfStamp {
     }
 
     /**
-     * Receive-side convenience: build the workblock for `messageId`
-     * and return the inbound `stamp`'s [stampValue]. Returns 0 when
+     * Receive-side convenience: return the inbound `stamp`'s
+     * [stampValue] over the better of the two workblock forms. Returns 0 when
      * the stamp is absent or the wrong length — i.e. "no proof of
      * work was done" — so the caller's `value >= requiredCost` test is
      * the single decision point.
@@ -269,10 +269,19 @@ object LxmfStamp {
         stamp: ByteArray?,
         messageId: ByteArray,
         crypto: CryptoProvider,
+        requiredCost: Int = Int.MAX_VALUE,
     ): Int {
         if (stamp == null || stamp.size != STAMP_SIZE) return 0
+        // SPEC §5.7.2 callout: LXMF 1.3.2 generates over the NON-expanded
+        // workblock (the 32-byte message_id itself) and LXMF ≤ 1.3.1 over
+        // the 3000-round expansion. Upstream's validate_stamp tries the
+        // non-expanded form first, then the expanded one. The first check
+        // is one SHA-256, so skip the 768 KiB expansion when it already
+        // meets [requiredCost].
+        val nonExpanded = stampValue(stamp, messageId, crypto)
+        if (nonExpanded >= requiredCost) return nonExpanded
         val workblock = buildWorkblock(messageId, crypto)
-        return stampValue(stamp, workblock, crypto)
+        return maxOf(nonExpanded, stampValue(stamp, workblock, crypto))
     }
 
     /**

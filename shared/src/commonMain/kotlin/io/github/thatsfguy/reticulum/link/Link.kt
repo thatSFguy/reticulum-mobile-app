@@ -10,6 +10,9 @@ import io.github.thatsfguy.reticulum.protocol.HEADER_1
 import io.github.thatsfguy.reticulum.protocol.Packet
 import io.github.thatsfguy.reticulum.protocol.SIGLENGTH
 import io.github.thatsfguy.reticulum.protocol.TRUNCATED_HASHLENGTH
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Reticulum Link: an encrypted bidirectional channel between two
@@ -30,6 +33,9 @@ const val LINK_MTU_SIZE    = 3
 const val LINK_KEYSIZE     = 64
 const val LINK_DEFAULT_MTU = 500
 const val MODE_AES256_CBC  = 0x01
+
+/** Upstream `Link.LINK_STAMP_TIMEOUT` (RNS 1.6.2), SPEC §6.1.1. */
+internal const val LINK_STAMP_TIMEOUT_MS = 15_000L
 
 /** Encode a 3-byte signalling field carrying mtu (low 21 bits) + mode (top 3 bits). */
 fun encodeSignalling(mtu: Int, mode: Int): ByteArray {
@@ -330,6 +336,12 @@ class Link(private val crypto: CryptoProvider) {
          *
          * @param peerLongTermSigPub responder's 32-byte Ed25519 pub from its announce.
          * @param peerDestHash responder's destination hash (16 bytes).
+         * @param linkCost SPEC §6.1.1 link-request stamp cost: the cost the
+         *   responder announced in its §4.7 trailer, else `Stamps.LR_COST`
+         *   (12.5). An RNS 1.6.2 responder silently ignores a LINKREQUEST
+         *   whose X25519 key misses its cost. Required on purpose: a default
+         *   would let a new call site send unstamped requests unnoticed.
+         *   Generation is bounded by the caller (upstream: 15 s).
          * @return The new link (state=PENDING; linkId not yet known) and the
          *   LINKREQUEST payload bytes. Caller wraps these in a PACKET_LINKREQ
          *   addressed to peerDestHash, then immediately calls [setLinkIdFromPacket].
@@ -339,6 +351,8 @@ class Link(private val crypto: CryptoProvider) {
             peerDestHash: ByteArray,
             crypto: CryptoProvider,
             nowMs: Long,
+            linkCost: Double,
+            dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Default,
         ): Pair<Link, ByteArray> {
             val link = Link(crypto)
             link.isInitiator = true
@@ -346,10 +360,28 @@ class Link(private val crypto: CryptoProvider) {
             link.ownerDestHash = peerDestHash
             link.createdAtMs = nowMs
 
-            link.ourX25519Priv = crypto.generateX25519PrivateKey()
-            link.ourX25519Pub  = crypto.x25519PublicKey(link.ourX25519Priv!!)
+            // Ed25519 first: it fixes the stamp material. Then draw X25519
+            // keys until one is a stamped key (RNS/Link.py:367-372).
             link.ourSigPriv    = crypto.generateEd25519PrivateKey()
             link.ourSigPub     = crypto.ed25519PublicKey(link.ourSigPriv!!)
+            // Upstream gives up after LINK_STAMP_TIMEOUT = 15 s, closes the
+            // link with STAMP_FAILURE and sends nothing. Throw a plain
+            // exception, not a TimeoutCancellationException, so callers
+            // see an ordinary failure rather than a cancellation.
+            // On [dispatcher]: the key search is ~ms to ~1 s of CPU and must
+            // stay off the UI thread. Tests pass their virtual-time dispatcher.
+            val (xPriv, xPub) = withContext(dispatcher) { withTimeoutOrNull(LINK_STAMP_TIMEOUT_MS) {
+                io.github.thatsfguy.reticulum.crypto.Stamps.generateStampedX25519(
+                    material = peerDestHash + link.ourSigPub!!,
+                    cost = linkCost,
+                    crypto = crypto,
+                    dispatcher = dispatcher,
+                )
+            } } ?: throw IllegalStateException(
+                "link request stamp (cost $linkCost) not found within ${LINK_STAMP_TIMEOUT_MS / 1000} s"
+            )
+            link.ourX25519Priv = xPriv
+            link.ourX25519Pub  = xPub
 
             link.signallingBytes = encodeSignalling(link.mtu, link.mode)
             val requestData = concatBytes(listOf(

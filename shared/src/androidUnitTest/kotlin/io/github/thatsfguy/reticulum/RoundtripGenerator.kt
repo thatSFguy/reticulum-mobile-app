@@ -233,6 +233,7 @@ class RoundtripGenerator {
             peerDestHash = bobDest,
             crypto = crypto,
             nowMs = 1_700_000_000_000L,
+            linkCost = 0.0,
         )
         val aliceLrPacket = buildPacket(
             headerType = HEADER_1,

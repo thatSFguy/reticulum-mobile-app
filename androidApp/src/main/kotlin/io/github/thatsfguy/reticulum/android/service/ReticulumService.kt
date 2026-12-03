@@ -193,6 +193,7 @@ class ReticulumService : Service() {
             stampCostProvider = { preferences.stampCost.value },
             enforceStampsProvider = { preferences.enforceStamps.value },
             nomadPageCache = repositories.nomadPageCache,
+            announceStampStore = preferences.announceStampStore,
             // RRC storage is always wired; the experimental Rooms UI
             // and openRrcSession stay unreachable behind the
             // experimentalRrc preference until the feature ships.

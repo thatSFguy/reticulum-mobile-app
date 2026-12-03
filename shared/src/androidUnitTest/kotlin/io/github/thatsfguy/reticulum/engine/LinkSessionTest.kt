@@ -1033,6 +1033,7 @@ class LinkSessionTest {
             peerDestHash       = TestVectors.Bob.destHash,
             crypto             = crypto,
             nowMs              = 1_700_000_000_000L,
+            linkCost           = 0.0,
         )
         val reqPkt = parsePacket(buildPacket(
             packetType = io.github.thatsfguy.reticulum.protocol.PACKET_LINKREQ,

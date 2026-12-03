@@ -11,10 +11,12 @@ import io.github.thatsfguy.reticulum.link.encodeSignalling
 import io.github.thatsfguy.reticulum.protocol.PACKET_LINKREQ
 import io.github.thatsfguy.reticulum.protocol.buildPacket
 import io.github.thatsfguy.reticulum.protocol.parsePacket
+import io.github.thatsfguy.reticulum.transport.hexToBytes
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -41,6 +43,37 @@ class LinkTest {
         assertTrue(crypto.ed25519Verify(signature, TestVectors.Link.signedData, TestVectors.Alice.sigPub))
     }
 
+    // SPEC §6.1.1: an RNS 1.6.2 responder ignores a LINKREQUEST whose
+    // X25519 key is not stamped to its cost (12.5 when none is announced).
+    @Test fun initiatorKeyIsStampedAtTheLinkCost() = runTest {
+        val crypto = TestVectors.crypto
+        val (initiator, requestData) = Link.createInitiator(
+            peerLongTermSigPub = TestVectors.Bob.sigPub,
+            peerDestHash       = TestVectors.Bob.destHash,
+            crypto             = crypto,
+            nowMs              = 1_700_000_000_000L,
+            linkCost           = io.github.thatsfguy.reticulum.crypto.Stamps.LR_COST,
+        )
+        val xPub = requestData.copyOfRange(0, 32)
+        val edPub = requestData.copyOfRange(32, 64)
+        assertContentEquals(initiator.ourX25519Pub, xPub)
+        assertTrue(io.github.thatsfguy.reticulum.crypto.Stamps.isStampedKey(
+            TestVectors.Bob.destHash + edPub, xPub, 12.5))
+        // the key still works for the handshake: it is a real X25519 pair
+        assertContentEquals(xPub, crypto.x25519PublicKey(initiator.ourX25519Priv!!))
+    }
+
+    // Key produced by upstream RNS 1.6.2 Stamps.generate_stamped_key at 12.5.
+    @Test fun upstreamStampedKeyValidates() {
+        val stamps = io.github.thatsfguy.reticulum.crypto.Stamps
+        val material = "d9587f0be518490591c181755404d851".hexToBytes() +
+            "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29".hexToBytes()
+        val key = "c7c6cb72e386f3bb92cb48061243a7d9a17abd9338231da3d9383dfe151f4059".hexToBytes()
+        assertTrue(stamps.isStampedKey(material, key, 12.5))
+        assertTrue(stamps.isStampedKey(material, key, 13.25))   // value 13.367
+        assertFalse(stamps.isStampedKey(material, key, 13.5))
+    }
+
     @Test fun responderRoundTrip() = runTest {
         val crypto = TestVectors.crypto
 
@@ -50,6 +83,7 @@ class LinkTest {
             peerDestHash       = TestVectors.Bob.destHash,
             crypto             = crypto,
             nowMs              = 1_700_000_000_000L,
+            linkCost           = 0.0,
         )
         assertEquals(64 + 3, requestData.size)
 
@@ -124,6 +158,7 @@ class LinkTest {
             peerDestHash       = TestVectors.Bob.destHash,
             crypto             = crypto,
             nowMs              = 1_700_000_000_000L,
+            linkCost           = 0.0,
         )
         val reqBytes = buildPacket(
             packetType = PACKET_LINKREQ,

@@ -111,6 +111,45 @@ suspend fun validateAnnounce(announce: ParsedAnnounce, crypto: CryptoProvider): 
 }
 
 /**
+ * An announce's app_data with its SPEC §4.7 stamp trailer checked.
+ *
+ * @property appData the application app_data: the trailer is cut off only
+ *   when its stamp validates, as upstream does. Otherwise the bytes are
+ *   left verbatim (RNS ≤ 1.5 peers, and any non-stamping implementation,
+ *   send no trailer at all).
+ * @property linkCost the link-request cost the destination announced, or
+ *   null when there was no valid trailer. An initiator stamps its
+ *   LINKREQUEST at this cost (SPEC §6.1.1).
+ */
+class AnnounceAppData(val appData: ByteArray, val linkCost: Double?)
+
+/**
+ * Split the SPEC §4.7 stamp trailer off [appData] when it is present and
+ * its stamp meets [requiredCost] (upstream's default `DESTINATION_COST`).
+ * One SHA-256; cheap enough to run on every announce.
+ *
+ * We do NOT drop unstamped announces the way RNS 1.6.2 does by default:
+ * older RNS, microReticulum and every pre-1.6 client send none, and they
+ * would vanish from the contact list.
+ */
+fun splitAnnounceStamp(
+    destHash: ByteArray,
+    publicKey: ByteArray,
+    nameHash: ByteArray,
+    appData: ByteArray,
+    requiredCost: Double = io.github.thatsfguy.reticulum.crypto.Stamps.DESTINATION_COST,
+): AnnounceAppData {
+    val stamps = io.github.thatsfguy.reticulum.crypto.Stamps
+    val trailer = stamps.readAnnounceTrailer(appData) ?: return AnnounceAppData(appData, null)
+    val material = stamps.announceMaterial(destHash, publicKey, nameHash)
+    if (!stamps.isValid(material, trailer.stamp, requiredCost)) return AnnounceAppData(appData, null)
+    return AnnounceAppData(
+        appData.copyOfRange(0, appData.size - stamps.ANNOUNCE_EXT_LENGTH),
+        trailer.linkCost,
+    )
+}
+
+/**
  * Build an announce for our identity.
  *
  * Returns (destHash, payload, hasRatchet). The caller wraps `payload` in a
@@ -125,6 +164,7 @@ suspend fun buildAnnounce(
     appData: ByteArray = ByteArray(0),
     ratchetPub: ByteArray? = null,
     nowSeconds: Long,
+    stampTrailer: ByteArray? = null,
 ): Triple<ByteArray, ByteArray, Boolean> {
     val identityHash = identity.hash ?: error("Identity not initialised")
     val nameHash = computeNameHash(crypto, appName)
@@ -135,6 +175,10 @@ suspend fun buildAnnounce(
     // emitting fully-random bytes here causes upstream's path table to
     // churn unpredictably (see buildRandomHash docs).
     val randomHash = buildRandomHash(crypto.randomBytes(5), nowSeconds)
+
+    // SPEC §4.7: the stamp trailer is part of app_data and goes on BEFORE
+    // signing, so the signature covers it (RNS/Destination.py:372-375).
+    val appData = if (stampTrailer != null) appData + stampTrailer else appData
 
     val signedParts = ArrayList<ByteArray>(6)
     signedParts.add(destHash)
@@ -255,7 +299,8 @@ data class PropagationNodeInfo(
  * legacy `False` flag, so that parser finds no name at all).
  *
  * Mirrors upstream's `pn_announce_data_is_valid` shape gate: anything that
- * is not a 7-element array with a bool at [2] and a map at [6] returns null.
+ * is not an array of at least 7 elements with a bool at [2] and a map at
+ * [6] returns null.
  * The name is metadata key `0x01` (`PN_META_NAME`, §5.9.5) and is **bytes**
  * on the wire; LXMF 1.2 puts **str** values beside it under other keys, so
  * accept either type rather than assuming one for the whole map.
@@ -263,7 +308,10 @@ data class PropagationNodeInfo(
 fun parsePropagationNodeAppData(appData: ByteArray): PropagationNodeInfo? {
     if (appData.isEmpty()) return null
     val decoded = runCatching { MessagePack.decode(appData) }.getOrNull() as? List<*> ?: return null
-    if (decoded.size != 7) return null
+    // SPEC §5.8.5: upstream's pn_announce_data_is_valid requires AT LEAST
+    // 7 elements. LXMF 1.3 emits 8 (element [7] carries fractional costs);
+    // an exact-7 check rejected every current upstream propagation node.
+    if (decoded.size < 7) return null
     val accepting = decoded[2] as? Boolean ?: return null
     val metadata = decoded[6] as? Map<*, *> ?: return null
     val rawName = metadata.entries.firstOrNull { (k, _) -> (k as? Number)?.toLong() == PN_META_NAME }?.value
@@ -363,9 +411,11 @@ fun extractStampCost(appData: ByteArray): Int? {
     if (list.size < 2) return null
     val raw = list[1] as? Number ?: return null
     val cost = raw.toInt()
-    // Upstream LXMRouter treats 0 / null identically to "no
-    // requirement"; cap at 254 per the inventory description.
-    return if (cost in 1..254) cost else null
+    // Upstream treats < 1 / null as "no requirement". Since LXMF 1.3 the
+    // valid range is 1 <= c < STAMP_COST_CAP (100), and upstream refuses to
+    // generate above it (SPEC §5.7.4). Element [1] is the cost rounded UP,
+    // so stamping at it always meets the exact fractional cost in [3].
+    return if (cost in 1 until io.github.thatsfguy.reticulum.crypto.Stamps.STAMP_COST_CAP) cost else null
 }
 
 /**

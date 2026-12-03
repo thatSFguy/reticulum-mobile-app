@@ -871,6 +871,8 @@ class EngineSendBugTest {
             scope = this,
             nowMs = { 1_700_000_000_000L },
             displayNameProvider = { "Test Sender" },
+            // stamp work on the virtual clock, not wall time (SPEC §6.1.1 / §7.1)
+            computeDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler),
         )
         return engine to repos
     }

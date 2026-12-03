@@ -138,11 +138,14 @@ fun shouldRotateRatchet(
  * Extract the target destination hash from a Reticulum
  * `rnstransport.path.request` DATA packet's payload.
  *
- * Wire layout: target_dest_hash(16) + random_tag(16) = 32 bytes for
- * a non-transport-enabled originator (which is what we are). Transport
- * instances append their own identity hash; we tolerate but don't
- * inspect that. Returns null if the payload is too short to be a
- * valid request.
+ * Every accepted form (SPEC §7.2.1: 32-byte legacy `dest || tag`,
+ * 48-byte `dest || transport_id || tag`, 64-byte stamped) starts with
+ * the 16-byte target, so that is all we read. Returns null if the
+ * payload is too short to be a valid request.
+ *
+ * We do not check the stamp on inbound requests. SPEC §7.2.4 rule 3
+ * lets a leaf skip it (answering costs one announce), and RNS ≤ 1.5
+ * peers, which send the unstamped forms, could not find us otherwise.
  *
  * Used by inbound DATA routing in the engine: when a path-request
  * arrives whose target is our own destHash, we must immediately
@@ -245,3 +248,27 @@ fun classifyLinkFailure(hopCount: Int, lastSeenMs: Long, nowMs: Long): String {
 }
 
 const val STALE_ANNOUNCE_THRESHOLD_MS: Long = 60L * 60L * 1000L  // 1 hour
+
+/**
+ * SPEC §7.1, RNS ≥ 1.6.0: build the 64-byte stamped path-request payload
+ *
+ *     target_dest_hash(16) || transport_id(16) || tag(16) || 0xC1 0x00 || stamp(14)
+ *
+ * `transport_id` is the requester's (ephemeral, for a leaf) transport
+ * identity hash. It is used only for loop detection, never to identify us.
+ * The stamp is proof-of-work over `target_dest_hash || tag` at
+ * `PR_VALUE = 15.8` (RNS/Transport.py:3919-3939, :4224-4232). An RNS 1.6.2
+ * node silently drops the unstamped 32- and 48-byte forms (§7.2.1).
+ */
+suspend fun buildStampedPathRequest(
+    targetDestHash: ByteArray,
+    transportId: ByteArray,
+    crypto: io.github.thatsfguy.reticulum.crypto.CryptoProvider,
+    tag: ByteArray = crypto.randomBytes(16),
+    dispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.Default,
+): ByteArray {
+    require(targetDestHash.size == 16 && transportId.size == 16 && tag.size == 16)
+    val stamps = io.github.thatsfguy.reticulum.crypto.Stamps
+    val stamp = stamps.generate(targetDestHash + tag, stamps.PR_VALUE, stamps.STAMP_LENGTH, crypto, dispatcher = dispatcher)
+    return targetDestHash + transportId + tag + byteArrayOf(stamps.EXT_PAYLOAD_MARKER, 0x00) + stamp
+}

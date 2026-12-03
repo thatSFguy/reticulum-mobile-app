@@ -145,6 +145,18 @@ class InteropLxmfTest {
                 appData    = appData,
                 ratchetPub = alice.ratchetPubKey,
                 nowSeconds = System.currentTimeMillis() / 1000,
+                // SPEC §4.7: RNS 1.6.2 rejects an unstamped announce.
+                stampTrailer = run {
+                    val stamps = io.github.thatsfguy.reticulum.crypto.Stamps
+                    val material = stamps.announceMaterial(
+                        aliceDest, alice.publicKey,
+                        io.github.thatsfguy.reticulum.crypto.computeNameHash(crypto, "lxmf.delivery"),
+                    )
+                    stamps.announceTrailer(
+                        stamps.generate(material, stamps.DESTINATION_VALUE, crypto = crypto),
+                        stamps.LXMF_DELIVERY_LINK_COST,
+                    )
+                },
             )
             val annPacket = buildPacket(
                 headerType    = HEADER_1,

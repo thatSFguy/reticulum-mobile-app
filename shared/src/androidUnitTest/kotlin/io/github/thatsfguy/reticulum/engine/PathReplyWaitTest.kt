@@ -56,6 +56,8 @@ class PathReplyWaitTest {
             scope = scope,
             nowMs = { 1_700_000_000_000L },
             displayNameProvider = { "Test" },
+            // stamp work on the virtual clock, not wall time (SPEC §6.1.1 / §7.1)
+            computeDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(scope.testScheduler),
         )
 
         /** A signed announce from [identity], relayed via [nextHop]. */

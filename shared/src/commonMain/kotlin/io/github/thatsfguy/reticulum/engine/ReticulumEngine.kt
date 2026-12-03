@@ -62,6 +62,7 @@ import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -115,6 +116,10 @@ internal const val MAX_STORED_RAWPACKET_BYTES = 64 * 1024
  * "" rather than truncated to invalid hex.
  */
 internal const val MAX_STORED_APPDATA_BYTES = 4 * 1024
+
+/** Upstream `PR_STAMP_TIMEOUT` (RNS 1.6.2): give up on a path-request stamp
+ *  after 15 s and send nothing. The link-request twin lives in link/Link.kt. */
+internal const val PR_STAMP_TIMEOUT_MS = 15_000L
 
 /**
  * Caps on the telemetry a destination row keeps.
@@ -779,6 +784,15 @@ class ReticulumEngine(
      *  version on next visit while a fresh fetch runs in the background.
      *  Null in tests or when the caller doesn't want caching. */
     private val nomadPageCache: io.github.thatsfguy.reticulum.store.NomadPageCacheRepository? = null,
+    /** Persists our SPEC §4.7 announce stamp across restarts. The in-memory
+     *  default is correct but re-does ~2^25 hashes of work every cold start;
+     *  both apps pass a real store. */
+    private val announceStampStore: io.github.thatsfguy.reticulum.store.AnnounceStampStore =
+        io.github.thatsfguy.reticulum.store.InMemoryAnnounceStampStore(),
+    /** Where path-request and link-request proof-of-work runs (SPEC §7.1,
+     *  §6.1.1). Off the UI thread in production; virtual-time tests pass
+     *  their test dispatcher so the work and its 15 s timeout share a clock. */
+    private val computeDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Default,
     /** Optional Reticulum Relay Chat storage. When provided, the
      *  experimental [openRrcSession] path is available and RRC room
      *  history / hub state are persisted via [RrcPersistence]. Null in
@@ -1020,6 +1034,14 @@ class ReticulumEngine(
      *  to keep the "unverified message → request identity" loop from
      *  spamming the mesh if the same unknown sender keeps writing. */
     private val pathRequestsSent = mutableSetOf<String>()
+
+    /**
+     * Our path-request `transport_id` (SPEC §7.1). A leaf has no
+     * persistent transport identity, so upstream uses an ephemeral one
+     * generated at start-up; this is ours. Only used by relays for loop
+     * detection — it identifies nothing.
+     */
+    private val pathRequestTransportId: ByteArray by lazy { crypto.randomBytes(16) }
 
     /** Truncated packet hashes (16 bytes, hex) of opportunistic DATA
      *  packets we've already accepted in this session. Senders like
@@ -1898,19 +1920,26 @@ class ReticulumEngine(
      * subsequent LINKREQUEST has a definite forward path AND a return
      * path for the LRPROOF.
      *
-     * Wire format (matches Python RNS Transport.py:2541-2588):
+     * Wire format (SPEC §7.1, RNS 1.6.2 Transport.request_path):
      *   - Packet: HEADER_1, DATA, PLAIN destination, BROADCAST transport, ctx=NONE
      *   - destHash: SHA-256(SHA-256("rnstransport.path.request")[:10])[:16]
-     *   - payload:  target_dest_hash(16) + random_tag(16) = 32 bytes
-     *     (only non-transport-enabled clients; transport instances also
-     *      include their own identity hash, which we are not.)
+     *   - payload:  the 64-byte stamped form, see [buildStampedPathRequest].
+     *     RNS 1.6.2 drops the old 32-byte `dest || tag` form we used to send.
      */
     suspend fun requestPath(targetDestHash: ByteArray) {
         require(targetDestHash.size == 16) { "targetDestHash must be 16 bytes" }
         if (!hasAnyTransport()) return
         val pathReqDest = computeDestinationHash(crypto, "rnstransport.path.request", ByteArray(0))
-        val tag = crypto.randomBytes(16)
-        val payload = targetDestHash + tag
+        // ~2^15.8 hashes, well under a second. Upstream gives up after
+        // PR_STAMP_TIMEOUT = 15 s and sends nothing; so do we.
+        val payload = withContext(computeDispatcher) {
+            withTimeoutOrNull(PR_STAMP_TIMEOUT_MS) {
+                buildStampedPathRequest(targetDestHash, pathRequestTransportId, crypto, dispatcher = computeDispatcher)
+            }
+        } ?: run {
+            _events.tryEmit(EngineEvent.Log("path? ${targetDestHash.toHex()} cancelled: stamp timed out"))
+            return
+        }
         val packet = buildPacket(
             headerType = HEADER_1,
             transportType = TRANSPORT_BROADCAST,
@@ -2071,6 +2100,8 @@ class ReticulumEngine(
             peerDestHash = dest.destHash,
             crypto = crypto,
             nowMs = nowMs(),
+            linkCost = linkCostFor(dest),
+            dispatcher = computeDispatcher,
         )
         // §2.3 LINKREQ conversion: same rule as DATA. Upstream RNS Transport
         // silently drops a HEADER_1 LINKREQ addressed to a destination that
@@ -2294,6 +2325,8 @@ class ReticulumEngine(
             peerDestHash = dest.destHash,
             crypto = crypto,
             nowMs = nowMs(),
+            linkCost = linkCostFor(dest),
+            dispatcher = computeDispatcher,
         )
         val useHeader2Lr = dest.hopCount > 1 && dest.nextHop != null
         val linkReqPacket = buildPacket(
@@ -2622,6 +2655,8 @@ class ReticulumEngine(
             peerDestHash = dest.destHash,
             crypto = crypto,
             nowMs = nowMs(),
+            linkCost = linkCostFor(dest),
+            dispatcher = computeDispatcher,
         )
         // §2.3 LINKREQ conversion — see fetchNomadPage for the full why.
         val useHeader2Lr = dest.hopCount > 1 && dest.nextHop != null
@@ -3462,7 +3497,21 @@ class ReticulumEngine(
             ))
             _events.tryEmit(EngineEvent.Log("ratchet rotated"))
         }
-        val name = displayNameProvider().ifBlank { "Reticulum Mobile" }
+        // 64 UTF-16 units is at most 192 UTF-8 bytes, which keeps a stamped
+        // ratchet announce under the 500-byte MTU (it has room for ~279
+        // name bytes once the 18-byte §4.7 trailer is on). Receivers cut
+        // names to 64 characters anyway (sanitizeDisplayName).
+        val name = displayNameProvider().ifBlank { "Reticulum Mobile" }.take(64)
+        val stamps = io.github.thatsfguy.reticulum.crypto.Stamps
+        // SPEC §4.7: RNS 1.6.2 drops an unstamped announce at every hop.
+        // Link cost: what LXMF 1.3.2 announces on lxmf.delivery
+        // (DELIVERY_LINK_COST = 3.25), so initiators stamp exactly as they
+        // would toward upstream. We do not enforce it on inbound
+        // LINKREQUESTs; older initiators send unstamped keys.
+        val stampTrailer = stamps.announceTrailer(
+            announceStamp(id, "lxmf.delivery"),
+            stamps.LXMF_DELIVERY_LINK_COST,
+        )
         val (destHash, payload, hasRatchet) = io.github.thatsfguy.reticulum.announce.buildAnnounce(
             identity = id,
             crypto = crypto,
@@ -3479,6 +3528,7 @@ class ReticulumEngine(
             ),
             ratchetPub = id.ratchetPubKey,
             nowSeconds = nowMs() / 1000L,
+            stampTrailer = stampTrailer,
         )
         // PATH_RESPONSE context (0x0B) when this announce is a reply
         // to a path? request, NONE (0x00) otherwise. Receivers
@@ -3502,6 +3552,51 @@ class ReticulumEngine(
             payload = payload,
         )
         return destHash to packet
+    }
+
+    private val announceStampLock = Mutex()
+    private var announceStampCache: ByteArray? = null
+
+    /**
+     * Our SPEC §4.7 announce stamp for [appName] under [id]: 14 bytes with
+     * `SHA-256(dest_hash || public_key || name_hash || stamp)` at or below
+     * the target for `DESTINATION_VALUE = 25.0` (upstream's generation
+     * value; receivers require 23.5). Computed once, persisted in
+     * [announceStampStore], and re-validated on every use, so a stamp that
+     * belongs to an older identity is regenerated, never sent. The first
+     * announce after install or upgrade waits for the search, as upstream's
+     * does (`Destination._await_stamp`).
+     */
+    private suspend fun announceStamp(
+        id: io.github.thatsfguy.reticulum.crypto.Identity,
+        appName: String,
+    ): ByteArray {
+        val stamps = io.github.thatsfguy.reticulum.crypto.Stamps
+        val identityHash = id.hash ?: error("Identity not initialised")
+        val material = stamps.announceMaterial(
+            computeDestinationHash(crypto, appName, identityHash),
+            id.publicKey,
+            io.github.thatsfguy.reticulum.crypto.computeNameHash(crypto, appName),
+        )
+        fun usable(s: ByteArray?) =
+            s != null && s.size == stamps.STAMP_LENGTH && stamps.isValid(material, s, stamps.DESTINATION_VALUE)
+        return announceStampLock.withLock {
+            announceStampCache?.takeIf(::usable)
+                ?: runCatching { announceStampStore.load() }.getOrNull()?.takeIf(::usable)?.also { announceStampCache = it }
+                ?: run {
+                    _events.tryEmit(EngineEvent.Log("generating announce stamp (one-time, RNS 1.6 §4.7)…"))
+                    val t0 = nowMs()
+                    val fresh = withContext(Dispatchers.Default) {
+                        stamps.generate(material, stamps.DESTINATION_VALUE, crypto = crypto)
+                    }
+                    announceStampCache = fresh
+                    runCatching { announceStampStore.save(fresh) }.onFailure {
+                        _events.tryEmit(EngineEvent.Log("announce stamp not persisted: ${it.message}"))
+                    }
+                    _events.tryEmit(EngineEvent.Log("announce stamp ready in ${nowMs() - t0} ms"))
+                    fresh
+                }
+        }
     }
 
     /** Build and broadcast an announce on ALL attached transports.
@@ -4709,6 +4804,8 @@ class ReticulumEngine(
             peerDestHash       = dest.destHash,
             crypto             = crypto,
             nowMs              = nowMs(),
+            linkCost           = linkCostFor(dest),
+            dispatcher         = computeDispatcher,
         )
         val useHeader2Lr = dest.hopCount > 1 && dest.nextHop != null
         val linkReqPacket = buildPacket(
@@ -5322,6 +5419,23 @@ class ReticulumEngine(
     }
 
     /**
+     * The link-request stamp cost to use toward [dest] (SPEC §6.1.1): the
+     * cost it announced in its §4.7 trailer, else upstream's `LR_COST`
+     * (12.5), which an RNS 1.6.2 responder requires when it announced
+     * none. appDataHex holds the raw app_data, trailer included, so this
+     * re-validates the stamp (one SHA-256) rather than trusting a
+     * trailer whose stamp doesn't check out.
+     */
+    private fun linkCostFor(dest: io.github.thatsfguy.reticulum.store.StoredDestination): Double {
+        val fallback = io.github.thatsfguy.reticulum.crypto.Stamps.LR_COST
+        if (dest.publicKey.size != 64 || dest.nameHash.size != 10) return fallback
+        val appData = destAppDataBytes(dest) ?: return fallback
+        return io.github.thatsfguy.reticulum.announce.splitAnnounceStamp(
+            dest.destHash, dest.publicKey, dest.nameHash, appData,
+        ).linkCost ?: fallback
+    }
+
+    /**
      * Decode a [StoredDestination]'s appData hex back to bytes for
      * stamp_cost / display_name extraction. Returns null when the hex
      * is empty or malformed — caller treats null as "no stamp
@@ -5399,6 +5513,7 @@ class ReticulumEngine(
                         stamp = stampBytes,
                         messageId = messageId,
                         crypto = crypto,
+                        requiredCost = requiredCost,
                     )
                 }
             } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
@@ -5624,6 +5739,14 @@ class ReticulumEngine(
         }
         val nameHashHex = parsed.nameHash.toHex()
         val knownService = KnownDestinations.byNameHashHex(nameHashHex)
+        // SPEC §4.7: an RNS ≥ 1.6 announce ends in an 18-byte stamp trailer.
+        // Application parsers see app_data with it cut off (only when the
+        // stamp validates, as upstream does). The STORED appDataHex keeps
+        // the raw bytes so the announced link cost can be re-derived when
+        // we open a link (linkCostFor).
+        val appData = io.github.thatsfguy.reticulum.announce.splitAnnounceStamp(
+            parsed.destHash, parsed.publicKey, parsed.nameHash, parsed.appData,
+        ).appData
         // RRC hubs announce app_data as CBOR (`{"proto","v","hub"}`,
         // SPEC §4.6) — not the msgpack LXMF shape extractDisplayName
         // parses. Feeding it to extractDisplayName misreads the CBOR
@@ -5633,10 +5756,10 @@ class ReticulumEngine(
         // parser finds nothing there, which is why every node used to list
         // as the generic "LXMF propagation node".
         val extractedName = when (knownService?.name) {
-            "rrc.hub" -> io.github.thatsfguy.reticulum.announce.extractRrcHubName(parsed.appData)
+            "rrc.hub" -> io.github.thatsfguy.reticulum.announce.extractRrcHubName(appData)
             "lxmf.propagation" ->
-                io.github.thatsfguy.reticulum.announce.parsePropagationNodeAppData(parsed.appData)?.name
-            else -> extractDisplayName(parsed.appData)
+                io.github.thatsfguy.reticulum.announce.parsePropagationNodeAppData(appData)?.name
+            else -> extractDisplayName(appData)
         }
 
         // Telemetry parse — only meaningful for non-LXMF announces.
@@ -5644,7 +5767,7 @@ class ReticulumEngine(
         // msgpack-encoded `[int_key: value]` (used by `rnstransport.broadcasts`
         // BackboneInterface / RNodeInterface / TCPInterface gossip). v0.1.51.
         val telemetry = if (knownService?.name != "lxmf.delivery") {
-            runCatching { parseTelemetryBytes(parsed.appData) }
+            runCatching { parseTelemetryBytes(appData) }
                 .getOrNull()
                 ?.takeIf { it.isNotEmpty() }
         } else null
@@ -6283,6 +6406,8 @@ class ReticulumEngine(
             peerDestHash = dest.destHash,
             crypto = crypto,
             nowMs = nowMs(),
+            linkCost = linkCostFor(dest),
+            dispatcher = computeDispatcher,
         )
         // §2.3 LINKREQ conversion — see fetchNomadPage for the full why.
         val useHeader2Lr = dest.hopCount > 1 && dest.nextHop != null

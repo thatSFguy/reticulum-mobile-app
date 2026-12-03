@@ -65,6 +65,7 @@ class ResponderSessionLimitsTest {
                 peerDestHash = ourDest,
                 crypto = TestVectors.crypto,
                 nowMs = now,
+                linkCost = 0.0,
             )
             return buildPacket(
                 headerType = HEADER_1, destType = DEST_SINGLE, packetType = PACKET_LINKREQ,

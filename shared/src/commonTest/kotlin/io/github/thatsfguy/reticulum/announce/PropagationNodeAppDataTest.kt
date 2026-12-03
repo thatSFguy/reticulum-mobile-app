@@ -45,10 +45,21 @@ class PropagationNodeAppDataTest {
         assertEquals("EvilNodegnp", info.name)
     }
 
+    // SPEC §5.8.5: LXMF 1.3 emits 8 elements ([7] = fractional costs);
+    // upstream's gate is len >= 7. Exact-7 rejected every current node.
+    @Test fun `LXMF 1_3 eight element announce is accepted`() {
+        val eight = MessagePack.encode(listOf(
+            false, 1_762_000_000L, true, 256L, 10_240L, listOf(16L, 3L, 18L),
+            mapOf(0xFE to "lxmd", 0x00 to "1.3.2", 0x01 to "PN13".encodeToByteArray()),
+            listOf(16.0, 3.0, 17.25),
+        ))
+        assertEquals("PN13", parsePropagationNodeAppData(eight)!!.name)
+    }
+
     @Test fun `wrong shapes are rejected including the lxmf_delivery shape`() {
         assertNull(parsePropagationNodeAppData(ByteArray(0)))
         assertNull(parsePropagationNodeAppData(MessagePack.encode(listOf("Alice".encodeToByteArray(), 8L))))
-        assertNull(parsePropagationNodeAppData(MessagePack.encode(listOf(false, 1L, true, 1L, 1L, listOf(1L), emptyMap<Any?, Any?>(), 9L))))
+        assertNull(parsePropagationNodeAppData(MessagePack.encode(listOf(false, 1L, true, 1L, 1L, listOf(1L)))))
         assertNull(parsePropagationNodeAppData("plain text".encodeToByteArray()))
     }
 }

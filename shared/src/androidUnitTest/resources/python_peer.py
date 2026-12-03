@@ -269,7 +269,37 @@ def cmd_build_resource(args):
     }
 
 
+def cmd_validate_path_request(args):
+    """SPEC §7.1/§7.2.1: parse a path-request payload the way RNS ≥ 1.6
+    does and check its stamp with upstream's own validator."""
+    _init_rns()
+    data = bytes.fromhex(args["payload_hex"])
+    parsed = RNS.Transport.parse_path_request(data)
+    if parsed is None:
+        return {"verified": False, "error": "parse_path_request returned None"}
+    dest, tid, tag, ext = parsed
+    if ext is None or len(ext) != 2 + RNS.Identity.STAMPLENGTH or ext[0] != RNS.Identity.EXTPAYLOADMARKER:
+        return {"verified": False, "error": f"no stamp extension (len {len(data)})"}
+    ok = RNS.Transport.validate_pr_stamp(ext[2:], dest, tag)
+    return {"verified": bool(ok), "dest_hash_hex": dest.hex(), "length": len(data)}
+
+
+def cmd_validate_link_request_stamp(args):
+    """SPEC §6.1.1: the check RNS.Link.validate_request runs with
+    LR_STAMPS_ENFORCED (RNS/Link.py:189-198)."""
+    _init_rns()
+    from RNS.Stamps import stamp_valid
+    data = bytes.fromhex(args["payload_hex"])
+    owner_hash = bytes.fromhex(args["dest_hash_hex"])
+    peer_pub_bytes = data[:RNS.Link.ECPUBSIZE//2]
+    peer_sig_pub_bytes = data[RNS.Link.ECPUBSIZE//2:RNS.Link.ECPUBSIZE]
+    ok = stamp_valid(peer_pub_bytes, float(args["cost"]), owner_hash + peer_sig_pub_bytes)
+    return {"verified": bool(ok)}
+
+
 HANDLERS = {
+    "validate_path_request": cmd_validate_path_request,
+    "validate_link_request_stamp": cmd_validate_link_request_stamp,
     "init_rns":           cmd_init_rns,
     "make_identity":      cmd_make_identity,
     "dest_hash":          cmd_dest_hash,

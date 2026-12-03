@@ -254,21 +254,23 @@ class AnnounceTest {
         assertEquals("epr", extractDisplayName(appData))
     }
 
-    @Test fun `extractStampCost accepts the full valid range 1 to 254`() {
-        // Boundary check both ends of the spec-cited range.
+    @Test fun `extractStampCost accepts the full valid range 1 to 99`() {
+        // SPEC §5.7.4, LXMF 1.3: 1 <= c < STAMP_COST_CAP (100).
         val one = MessagePack.encode(listOf<Any?>("n".encodeToByteArray(), 1))
-        val twoFiftyFour = MessagePack.encode(listOf<Any?>("n".encodeToByteArray(), 254))
+        val ninetyNine = MessagePack.encode(listOf<Any?>("n".encodeToByteArray(), 99))
         assertEquals(1, extractStampCost(one))
-        assertEquals(254, extractStampCost(twoFiftyFour))
+        assertEquals(99, extractStampCost(ninetyNine))
     }
 
     @Test fun `extractStampCost rejects out-of-range values`() {
-        // 255 + are out of the documented inventory (§5.7.4 says 1..254).
-        // Caller treats null as "no requirement"; better to refuse the
-        // bogus value than feed it into the PoW loop where it'd take
-        // 2^255 tries.
-        val tooHigh = MessagePack.encode(listOf<Any?>("n".encodeToByteArray(), 255))
-        kotlin.test.assertNull(extractStampCost(tooHigh))
+        // >= 100 is refused by upstream's setter and upstream will not
+        // generate a stamp above the cap (SPEC §5.7.4). Caller treats null
+        // as "no requirement"; better than feeding a bogus cost into the
+        // PoW loop. LXMF 1.2 could announce 100..254; those are now null.
+        for (bad in listOf(100, 254, 255)) {
+            val tooHigh = MessagePack.encode(listOf<Any?>("n".encodeToByteArray(), bad))
+            kotlin.test.assertNull(extractStampCost(tooHigh), "cost $bad")
+        }
     }
 
     @Test fun `extractStampCost is robust to non-msgpack bytes`() {

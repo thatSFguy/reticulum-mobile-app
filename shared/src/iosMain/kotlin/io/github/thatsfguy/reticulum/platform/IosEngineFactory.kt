@@ -103,6 +103,7 @@ class IosEngineFactory(
         stampCostProvider = stampCostProvider,
         enforceStampsProvider = enforceStampsProvider,
         nomadPageCache = repositories.nomadPageCache,
+        announceStampStore = UserDefaultsAnnounceStampStore(),
         rrcRepo = repositories.rrc,
         attachmentStore = attachmentStore,
     )
@@ -661,4 +662,20 @@ suspend fun openRrcSessionBridge(
         onSuccess = { null },
         onFailure = { it.message ?: "Failed to open RRC session" },
     )
+}
+
+/**
+ * SPEC §4.7 announce stamp in `NSUserDefaults`, so the ~2^25-hash search
+ * runs once per identity, mirroring Android's SharedPreferences store.
+ * Public data; the engine re-validates it against the current identity.
+ */
+private class UserDefaultsAnnounceStampStore : io.github.thatsfguy.reticulum.store.AnnounceStampStore {
+    private val defaults = platform.Foundation.NSUserDefaults.standardUserDefaults
+    override fun load(): ByteArray? = defaults.stringForKey(KEY)
+        ?.takeIf { it.length == 28 && it.all { c -> c in "0123456789abcdef" } }
+        ?.chunked(2)?.map { it.toInt(16).toByte() }?.toByteArray()
+    override fun save(stamp: ByteArray) {
+        defaults.setObject(stamp.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }, KEY)
+    }
+    private companion object { const val KEY = "reticulum.announce_stamp" }
 }
