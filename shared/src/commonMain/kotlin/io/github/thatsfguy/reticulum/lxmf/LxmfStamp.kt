@@ -30,11 +30,9 @@ import kotlinx.coroutines.ensureActive
  */
 object LxmfStamp {
 
-    /** SPEC §5.7.2: `WORKBLOCK_EXPAND_ROUNDS = 3000` for regular
-     *  message stamps. (1000 for propagation-node stamps and 25 for
-     *  peering keys — out of scope here; this implementation only
-     *  serves message-stamp generation, which is the only case our
-     *  outbound LXMF path needs.) */
+    /** SPEC §5.7.2: `WORKBLOCK_EXPAND_ROUNDS_LEGACY = 3000`, the
+     *  expansion LXMF ≤ 1.3.1 generated message stamps over. Since LXMF
+     *  1.3.2 it is used only to validate; see [generateOutboundStamp]. */
     const val WORKBLOCK_EXPAND_ROUNDS: Int = 3000
 
     /** SPEC §5.7.1: `LXMessage.STAMP_SIZE = HASHLENGTH//8 = 32 bytes`. */
@@ -191,6 +189,21 @@ object LxmfStamp {
      * so the user can abort an in-progress send before the search
      * completes.
      */
+    /**
+     * The stamp we attach to an outbound message: SPEC §5.7.2 callout,
+     * "Sender: emit the non-expanded form to match upstream". LXMF 1.3.2
+     * generates over the bare 32-byte message_id
+     * (`LXMF/LXMessage.py:335`, `WORKBLOCK_EXPAND_ROUNDS = 0`), and LXMF
+     * 1.3 labels its expanded-form fallback transitory. An LXMF ≤ 1.2
+     * recipient validates only the expanded form, so if it enforces
+     * stamps it drops these; one that doesn't enforce only flags them.
+     */
+    suspend fun generateOutboundStamp(
+        messageId: ByteArray,
+        targetCost: Int,
+        crypto: CryptoProvider,
+    ): ByteArray = findStamp(messageId, targetCost, crypto)
+
     suspend fun findStamp(
         workblock: ByteArray,
         targetCost: Int,

@@ -139,6 +139,23 @@ class InteropAnnounceTest {
 
     /** SPEC §6.1.1: upstream's LR_STAMPS_ENFORCED check accepts our
      *  LINKREQUEST key, at the 12.5 default and at LXMF's 3.25. */
+    @Test fun usToPython_lxmfMessageStampIsNonExpanded() = runBlocking {
+        // SPEC §5.7.2 callout: we emit the form LXMF 1.3.2 emits.
+        val peer = PythonPeer.startOrSkip()
+        Assume.assumeTrue(peer != null)
+        peer!!.use {
+            val messageId = crypto.randomBytes(32)
+            val cost = 10
+            val stamp = io.github.thatsfguy.reticulum.lxmf.LxmfStamp.generateOutboundStamp(messageId, cost, crypto)
+            val r = peer.call("lxmf_stamp_value", mapOf(
+                "message_id_hex" to messageId.toHex(),
+                "stamp_hex" to stamp.toHex(),
+            ))
+            val value = (r["non_expanded"] as Number).toInt()
+            assertTrue(value >= cost, "LXMF 1.3.2 scored our stamp $value < $cost")
+        }
+    }
+
     @Test fun usToPython_stampedLinkRequest() = runBlocking {
         val peer = PythonPeer.startOrSkip()
         Assume.assumeTrue(peer != null)

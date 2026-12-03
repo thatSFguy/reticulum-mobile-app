@@ -297,7 +297,22 @@ def cmd_validate_link_request_stamp(args):
     return {"verified": bool(ok)}
 
 
+def cmd_lxmf_stamp_value(args):
+    """SPEC §5.7.2: score an LXMF message stamp the way LXMF 1.3.2's
+    LXMessage.validate_stamp does, over both workblock forms."""
+    from LXMF import LXStamper
+    message_id = bytes.fromhex(args["message_id_hex"])
+    stamp = bytes.fromhex(args["stamp_hex"])
+    ne = LXStamper.stamp_workblock(message_id, no_expand=True)
+    ex = LXStamper.stamp_workblock(message_id, expand_rounds=LXStamper.WORKBLOCK_EXPAND_ROUNDS_LEGACY)
+    return {
+        "non_expanded": LXStamper.stamp_value(ne, stamp),
+        "expanded": LXStamper.stamp_value(ex, stamp),
+    }
+
+
 HANDLERS = {
+    "lxmf_stamp_value":   cmd_lxmf_stamp_value,
     "validate_path_request": cmd_validate_path_request,
     "validate_link_request_stamp": cmd_validate_link_request_stamp,
     "init_rns":           cmd_init_rns,

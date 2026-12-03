@@ -5860,9 +5860,9 @@ class ReticulumEngine(
                 _events.tryEmit(EngineEvent.Log(
                     "msg #$msgId: computing stamp (cost=$stampCost, expected ~${1 shl stampCost} tries)"
                 ))
-                val workblock = io.github.thatsfguy.reticulum.lxmf.LxmfStamp.buildWorkblock(messageId, crypto)
                 val started = nowMs()
-                val stamp = io.github.thatsfguy.reticulum.lxmf.LxmfStamp.findStamp(workblock, stampCost, crypto)
+                // Non-expanded workblock, as LXMF 1.3.2 emits (SPEC §5.7.2).
+                val stamp = io.github.thatsfguy.reticulum.lxmf.LxmfStamp.generateOutboundStamp(messageId, stampCost, crypto)
                 val elapsed = nowMs() - started
                 _events.tryEmit(EngineEvent.Log("msg #$msgId: ✓ stamp computed in ${elapsed}ms"))
                 stamp
