@@ -1,0 +1,1 @@
+• Relay Chat: delivery receipts for messages a hub sends you are now signed with the link's own key, as the Reticulum spec requires. Hubs on reticulum-go 0.10 and stock RNS 1.6.2 rejected every receipt before, and could retransmit or drop the link.
