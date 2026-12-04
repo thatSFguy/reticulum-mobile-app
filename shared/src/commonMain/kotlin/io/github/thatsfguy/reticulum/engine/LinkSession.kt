@@ -2,7 +2,6 @@ package io.github.thatsfguy.reticulum.engine
 
 import io.github.thatsfguy.reticulum.codec.MessagePack
 import io.github.thatsfguy.reticulum.crypto.CryptoProvider
-import io.github.thatsfguy.reticulum.crypto.Identity
 import io.github.thatsfguy.reticulum.crypto.TokenCrypto
 import io.github.thatsfguy.reticulum.link.Link
 import io.github.thatsfguy.reticulum.link.LinkState
@@ -88,11 +87,6 @@ class LinkSession internal constructor(
     private val sender: suspend (ByteArray) -> Unit,
     private val nowMs: () -> Long,
     private val logger: (String) -> Unit = {},
-    /** Our long-term identity — required to sign §6.5 PROOF receipts for
-     *  inbound CTX_NONE link DATA. Null for request/response-only
-     *  sessions (NomadNet page fetch, propagation) that never receive
-     *  unsolicited DATA and so never emit receipts. */
-    private val ourIdentity: Identity? = null,
     /** Callback for decrypted inbound CTX_NONE link DATA. Set by RRC,
      *  whose hub streams unsolicited DATA; null leaves [handleLinkData]
      *  a no-op so the request/response flows are byte-for-byte
@@ -1183,17 +1177,22 @@ class LinkSession internal constructor(
      * Emit a §6.5.1 explicit-form PROOF receipt for an inbound link
      * DATA packet: `proof_data = packet_hash(32) || Ed25519_sign(hash)(64)`,
      * sent as a PACKET_PROOF / DEST_LINK / CTX_NONE to the link_id.
-     * Mirrors `ResponderLinkSession.sendPacketProof`. Requires
-     * [ourIdentity]; logs and skips when null (the peer then
-     * retransmits — a loud failure beats a silent wrong receipt).
+     *
+     * Signed with the LINK's Ed25519 key, not our long-term identity
+     * (SPEC §6.5.1; upstream `Link.prove_packet` → `self.sign` →
+     * `self.sig_prv`). On this initiator side that is the ephemeral key
+     * whose public half rode in the LINKREQUEST, and the responder
+     * verifies against it (`peer_sig_pub`). Signing with the identity
+     * key made every receipt fail at a spec-conformant responder
+     * ("link proof signature invalid", issue #68).
      */
     private suspend fun sendPacketProof(originalDataPacket: Packet) {
-        val identity = ourIdentity ?: run {
-            logger("inbound link DATA but no identity to sign §6.5 proof — peer will retransmit")
+        val sigPriv = link.ourSigPriv ?: run {
+            logger("inbound link DATA but link has no signing key for the §6.5 proof — peer will retransmit")
             return
         }
         val fullHash = computePacketFullHash(originalDataPacket, crypto)  // 32 bytes
-        val signature = identity.sign(fullHash)                          // 64 bytes
+        val signature = crypto.ed25519Sign(fullHash, sigPriv)            // 64 bytes
         val proofData = ByteArray(fullHash.size + signature.size).also {
             fullHash.copyInto(it, 0)
             signature.copyInto(it, fullHash.size)

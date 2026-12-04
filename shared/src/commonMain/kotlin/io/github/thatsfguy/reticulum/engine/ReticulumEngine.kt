@@ -6679,7 +6679,6 @@ class ReticulumEngine(
             sender = { pkt -> sendForLink(linkIdHex, pkt) },
             nowMs = nowMs,
             logger = { line -> _events.tryEmit(EngineEvent.Log("[rrc $linkIdHex] $line")) },
-            ourIdentity = identity,
             onLinkData = { frame -> rrcSession?.onInbound(frame) },
             onResourceData = { bytes -> rrcSession?.onResourcePayload(bytes) },
             onClosed = { reason ->

@@ -100,6 +100,70 @@ class LinkSessionProofTest {
         @Suppress("UNUSED_EXPRESSION") dataPacketRaw
     }
 
+    /**
+     * Issue #68 / SPEC §6.5.1: a proof WE emit as link initiator must
+     * verify the way an upstream responder checks it: against the
+     * Ed25519 pub carried in the LINKREQUEST (`peer_sig_pub`), not
+     * against our long-term identity. Real handshake, real responder
+     * Link, DATA encrypted by the responder side.
+     */
+    @Test fun initiatorEmittedProof_verifiesAgainstLinkRequestKey() = runTest {
+        val crypto = TestVectors.crypto
+        val (initiator, requestData) = Link.createInitiator(
+            peerLongTermSigPub = TestVectors.Bob.sigPub,
+            peerDestHash       = TestVectors.Bob.destHash,
+            crypto             = crypto,
+            nowMs              = 1_700_000_000_000L,
+            linkCost           = 0.0,
+        )
+        val reqPkt = parsePacket(buildPacket(
+            packetType = io.github.thatsfguy.reticulum.protocol.PACKET_LINKREQ,
+            destHash   = TestVectors.Bob.destHash,
+            payload    = requestData,
+        ))
+        assertNotNull(reqPkt)
+        initiator.setLinkIdFromPacket(reqPkt)
+        val bob = Identity(crypto)
+        bob.loadFromPrivateKeys(
+            encPriv = TestVectors.Bob.encPriv,
+            sigPriv = TestVectors.Bob.sigPriv,
+            ratchetPriv = TestVectors.Bob.ratchetPriv,
+        )
+        val (responder, proofData) = Link.validateRequest(reqPkt, bob, crypto)
+        assertTrue(initiator.validateProof(proofData, nowMs = 1_700_000_001_000L) is Link.LrProofResult.Success)
+
+        val outbound = mutableListOf<ByteArray>()
+        val session = LinkSession(
+            link       = initiator,
+            crypto     = crypto,
+            sender     = { pkt -> outbound.add(pkt) },
+            nowMs      = { 1_700_000_002_000L },
+            logger     = { },
+            onLinkData = { },
+        )
+
+        // The responder (e.g. an RRC hub) sends unsolicited link DATA.
+        val dataPkt = parsePacket(buildPacket(
+            destType   = DEST_LINK,
+            packetType = io.github.thatsfguy.reticulum.protocol.PACKET_DATA,
+            destHash   = initiator.linkId!!,
+            context    = CTX_NONE,
+            payload    = responder.encrypt("hub frame".encodeToByteArray()),
+        ))
+        assertNotNull(dataPkt)
+        session.handlePacket(dataPkt, rssi = null)
+
+        val proof = outbound.map { parsePacket(it)!! }.single { it.packetType == PACKET_PROOF }
+        val hash = proof.payload.copyOfRange(0, 32)
+        val sig = proof.payload.copyOfRange(32, 96)
+        assertTrue(hash.contentEquals(computePacketFullHash(dataPkt, crypto)), "proof must carry the DATA packet hash")
+        // What the responder checks against: the LINKREQUEST's Ed25519 pub.
+        val lrSigPub = requestData.copyOfRange(32, 64)
+        assertTrue(lrSigPub.contentEquals(responder.peerEd25519Pub!!))
+        assertTrue(crypto.ed25519Verify(sig, hash, lrSigPub),
+            "initiator link DATA proof must verify against the LINKREQUEST's Ed25519 key")
+    }
+
     // ---- shared setup -----------------------------------------------------
 
     /**

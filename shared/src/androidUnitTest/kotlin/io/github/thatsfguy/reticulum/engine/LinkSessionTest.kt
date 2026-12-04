@@ -1265,11 +1265,7 @@ class LinkSessionTest {
 
     @Test fun `inbound CTX_NONE link DATA is decrypted, delivered to onLinkData, and proofed`() = runTest {
         val received = CompletableDeferred<ByteArray>()
-        val identity = io.github.thatsfguy.reticulum.crypto.Identity(TestVectors.crypto).apply {
-            loadFromPrivateKeys(TestVectors.Alice.encPriv, TestVectors.Alice.sigPriv)
-        }
         val (session, link, sentPackets) = newActiveLinkSession(
-            ourIdentity = identity,
             onLinkData = { received.complete(it) },
         )
         val tokenCrypto = TokenCrypto(TestVectors.crypto)
@@ -1290,6 +1286,14 @@ class LinkSessionTest {
         assertEquals(PACKET_PROOF, proof.packetType)
         assertEquals(96, proof.payload.size, "explicit §6.5.1 proof is hash(32)+sig(64)")
         assertContentEquals(link.linkId, proof.destHash)
+        // §6.5.1: signed with the LINK's key (the responder checks it
+        // against the Ed25519 pub from the LINKREQUEST), issue #68.
+        val hash = proof.payload.copyOfRange(0, 32)
+        val sig = proof.payload.copyOfRange(32, 96)
+        assertTrue(
+            TestVectors.crypto.ed25519Verify(sig, hash, link.ourSigPub!!),
+            "link DATA proof must verify against the link's own signing key",
+        )
     }
 
     @Test fun `sendData emits encrypted CTX_NONE link DATA addressed to the link_id`() = runTest {
@@ -1310,7 +1314,6 @@ class LinkSessionTest {
     }
 
     private fun TestScope.newActiveLinkSession(
-        ourIdentity: io.github.thatsfguy.reticulum.crypto.Identity? = null,
         onLinkData: (suspend (ByteArray) -> Unit)? = null,
     ): TestRig {
         val sentPackets = mutableListOf<ByteArray>()
@@ -1328,6 +1331,9 @@ class LinkSessionTest {
             crypto.hkdfDerive(pseudoShared, link.linkId!!, ByteArray(0), 64)
         }
         link.state = LinkState.ACTIVE
+        // Initiator-style ephemeral signing key, as Link.createInitiator makes.
+        link.ourSigPriv = crypto.generateEd25519PrivateKey()
+        link.ourSigPub = crypto.ed25519PublicKey(link.ourSigPriv!!)
 
         val session = LinkSession(
             link = link,
@@ -1335,7 +1341,6 @@ class LinkSessionTest {
             sender = { packet -> sentPackets.add(packet) },
             nowMs = { 1_700_000_000_000L },
             logger = { },
-            ourIdentity = ourIdentity,
             onLinkData = onLinkData,
         )
         return TestRig(session, link, sentPackets)
