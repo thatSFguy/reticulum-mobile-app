@@ -1,1 +1,1 @@
-• Removed the experimental agnostic-LoRa-Net (ALN) Bluetooth transport and its setting. It was off by default. If you had used it, the saved node details are deleted the first time you open this version. All other connections work as before.
+• agnostic-LoRa-Net (ALN) nodes now connect through the standard RNode interface, so the separate experimental ALN connection and its setting are gone. To use an ALN node, pick it under Settings → Connection → Add node, like any RNode. Details saved by the old ALN connection are deleted the first time you open this version.
