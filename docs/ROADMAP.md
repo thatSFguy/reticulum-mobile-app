@@ -121,7 +121,7 @@ Closed this pass (all local-only; pending one CI run to compile-verify):
   import, alongside the existing `.rmid` flow. Mirrors Android `SettingsScreen`.
 
 Known platform limitations (NOT parity gaps — iOS forbids the hardware access):
-Bluetooth Classic SPP, USB-serial RNode, and the ALN BLE tunnel are Android-only.
+Bluetooth Classic SPP and USB-serial RNode are Android-only.
 
 **Inline voice clips (`FIELD_AUDIO` / Opus-in-Ogg) — implemented, pending
 verification.** Built 2026-06-27 on branch `ios-parity-keychain-vault`:
@@ -207,8 +207,6 @@ messaging / protocol / reliability fundamentals.
 - iOS cosmetic-parity polish — full emoji picker (6-emoji palette is fine),
   Nodes-row `source=`/"waiting for announce", Nomad "Cached" filter,
   Announce-button feedback.
-- iOS agnostic-LoRa-Net (ALN) transport — experimental; revisit when the ALN
-  contract stabilises.
 
 Kept deliberately (NOT cancelled): **AutoInterface** / UDP-multicast LAN
 discovery — real interop value.

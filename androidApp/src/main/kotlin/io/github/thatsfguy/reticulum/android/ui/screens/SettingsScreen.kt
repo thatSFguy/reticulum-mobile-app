@@ -63,9 +63,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import io.github.thatsfguy.reticulum.android.platform.BlePermissions
-import io.github.thatsfguy.reticulum.android.platform.BleScanKind
-import io.github.thatsfguy.reticulum.android.platform.BleScanner
-import io.github.thatsfguy.reticulum.android.platform.DiscoveredDevice
 import io.github.thatsfguy.reticulum.android.platform.DiscoveredNode
 import io.github.thatsfguy.reticulum.android.platform.NodeDiscovery
 import io.github.thatsfguy.reticulum.android.platform.NodeTransport
@@ -125,18 +122,6 @@ fun SettingsScreen(
         ?: kotlinx.coroutines.flow.MutableStateFlow("")).collectAsState()
     val savedBleName by (service?.prefs?.bleName
         ?: kotlinx.coroutines.flow.MutableStateFlow("")).collectAsState()
-    val savedAgnLoraAddress by (service?.prefs?.agnosticLoraAddress
-        ?: kotlinx.coroutines.flow.MutableStateFlow("")).collectAsState()
-    val savedAgnLoraName by (service?.prefs?.agnosticLoraName
-        ?: kotlinx.coroutines.flow.MutableStateFlow("")).collectAsState()
-    // agnostic-LoRa-Net isn't released yet — its connect UI is gated
-    // behind this opt-in toggle (Optional features section).
-    val agnLoraEnabled by (service?.prefs?.agnosticLoraEnabled
-        ?: kotlinx.coroutines.flow.MutableStateFlow(false)).collectAsState()
-    // The node id we're attached to (32-hex), learned from the
-    // register-ack/heartbeat after connect — display-only reference.
-    val agnLoraNodeId by (service?.agnosticLoraNodeId
-        ?: kotlinx.coroutines.flow.MutableStateFlow<String?>(null)).collectAsState()
     val savedLastKinds by (service?.prefs?.lastTransportKinds
         ?: kotlinx.coroutines.flow.MutableStateFlow(emptySet<String>())).collectAsState()
     val savedNodes by (service?.prefs?.savedNodes
@@ -151,13 +136,6 @@ fun SettingsScreen(
     // update, and the screen reflects the new "current" host/port).
     var tcpHost by remember(savedHost) { mutableStateOf(savedHost) }
     var tcpPort by remember(savedPort) { mutableStateOf(savedPort.toString()) }
-    // agnostic-LoRa-Net node: BLE MAC + display name come from the scan and
-    // re-seed from prefs after a successful connect. There is no user-set
-    // uplink any more — routing is identity-addressed via the mesh directory,
-    // and the connected node id is shown read-only for reference (it's learned
-    // post-connect; the attached node is never a routing target, §0.5/BR-5).
-    var agnLoraAddress by remember(savedAgnLoraAddress) { mutableStateOf(savedAgnLoraAddress) }
-    var agnLoraName by remember(savedAgnLoraName) { mutableStateOf(savedAgnLoraName) }
     var nameDraft by remember(displayName) { mutableStateOf(displayName) }
     var showResetConfirm by remember { mutableStateOf(false) }
     // null = the Settings index; non-null = a drilled-in sub-screen.
@@ -212,8 +190,6 @@ fun SettingsScreen(
                             savedBtName.ifBlank { savedBtAddress }
                         io.github.thatsfguy.reticulum.engine.ReticulumEngine.TransportKind.Tcp ->
                             "$savedHost:$savedPort"
-                        io.github.thatsfguy.reticulum.engine.ReticulumEngine.TransportKind.AgnosticLora ->
-                            savedAgnLoraName.ifBlank { savedAgnLoraAddress }
                         io.github.thatsfguy.reticulum.engine.ReticulumEngine.TransportKind.KissTcp ->
                             "$savedKissHost:$savedKissPort"
                         else -> ""
@@ -485,7 +461,7 @@ fun SettingsScreen(
             val btTransportBusy = bleBusy || btClassicBusy
             // "Reconnect last" routes by whichever Bluetooth transport
             // kind is in the remembered set (at most one of BLE/BtClassic
-            // is Bluetooth; non-BT kinds like TCP/AgnLoRa are unaffected).
+            // is Bluetooth; non-BT kinds like TCP are unaffected).
             val lastBleSaved = ConnectionMemory.KIND_BLE in savedLastKinds && savedBleAddress.isNotBlank()
             val lastBtSaved = ConnectionMemory.KIND_BT_CLASSIC in savedLastKinds && savedBtAddress.isNotBlank()
             if (lastBleSaved || lastBtSaved) {
@@ -535,102 +511,6 @@ fun SettingsScreen(
                     onDismiss = { showAddNodeDialog = false },
                 )
             }
-
-            // agnostic-LoRa-Net (ALN) isn't released yet — the whole
-            // connect block is gated behind the Optional-features toggle.
-            if (agnLoraEnabled) {
-            Spacer(Modifier.height(8.dp))
-            Text("agnostic-LoRa-Net node (BLE)", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Attach over BLE to an agnostic-LoRa-Net node (advertises as ALN-…). The " +
-                    "node carries your Reticulum traffic into its LoRa mesh — above this link the " +
-                    "app behaves just like a TCP transport node: announces arrive, contacts and " +
-                    "nodes populate, messages flow. The node drives its own radio, so there's no " +
-                    "radio-config UI and no per-message RSSI/SNR.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            var showAgnLoraScan by remember { mutableStateOf(false) }
-            val agnLoraEntry = connections.firstOrNull {
-                it.kind == io.github.thatsfguy.reticulum.engine.ReticulumEngine.TransportKind.AgnosticLora
-            }
-            val agnLoraPending =
-                io.github.thatsfguy.reticulum.engine.ReticulumEngine.TransportKind.AgnosticLora in pendingKinds
-            val agnLoraAttached = agnLoraEntry != null || agnLoraPending
-            val agnLoraConnected = agnLoraEntry?.transport == TransportState.Connected
-
-            if (agnLoraAddress.isNotBlank()) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Node: ${agnLoraName.takeIf { it.isNotBlank() } ?: "(unnamed)"} · $agnLoraAddress",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            // The connected node's full id, learned from the directory after
-            // connect (the adv name only carries a label/8-hex). Read-only —
-            // routing is identity-addressed via the mesh directory.
-            agnLoraNodeId?.let { nodeId ->
-                Text(
-                    "Node id: $nodeId",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            val agnLoraReady = agnLoraAddress.isNotBlank()
-            Spacer(Modifier.height(4.dp))
-            // Idle → [Scan] [Connect]; attached → [Disconnect/Cancel].
-            // At most two buttons so labels never wrap to vertical text.
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!agnLoraAttached) {
-                    Button(
-                        onClick = {
-                            val missing = BlePermissions.missing(context)
-                            if (missing.isNotEmpty()) onRequestPermissions(missing.toTypedArray())
-                            else showAgnLoraScan = true
-                        },
-                    ) { Text("Scan", maxLines = 1) }
-                    Button(
-                        onClick = {
-                            ReticulumService.connectAgnosticLora(
-                                context, agnLoraAddress.trim(), agnLoraName.ifBlank { null },
-                                uplink = null, // no user-set uplink — directory addressing
-                            )
-                        },
-                        enabled = agnLoraReady,
-                    ) { Text("Connect", maxLines = 1) }
-                } else {
-                    OutlinedButton(onClick = {
-                        ReticulumService.disconnectKind(
-                            context,
-                            io.github.thatsfguy.reticulum.engine.ReticulumEngine.TransportKind.AgnosticLora,
-                        )
-                    }) {
-                        Text(if (agnLoraConnected) "Disconnect" else "Cancel", maxLines = 1)
-                    }
-                }
-            }
-
-            if (showAgnLoraScan) {
-                BleScanDialog(
-                    kind = BleScanKind.AgnLoRa,
-                    onPick = { device ->
-                        showAgnLoraScan = false
-                        agnLoraAddress = device.address
-                        agnLoraName = device.name ?: ""
-                        // Deliberately NO uplink auto-fill: the attached node
-                        // is almost never the right place to pin traffic to
-                        // (mobile-app-testing.md §0.5 — "a wrong uplink looks
-                        // like success"). Identity addressing handles routing.
-                    },
-                    onDismiss = { showAgnLoraScan = false },
-                )
-            }
-            } // end if (agnLoraEnabled)
 
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1598,34 +1478,6 @@ fun SettingsScreen(
                     onCheckedChange = { service?.prefs?.setExperimentalRrc(it) },
                 )
             }
-
-            Spacer(Modifier.height(16.dp))
-
-            // agnostic-LoRa-Net BLE transport — not released yet, so its
-            // connect UI in Settings → Connection stays hidden until this
-            // is enabled.
-            val agnLoraEnabledPref by (service?.prefs?.agnosticLoraEnabled
-                ?: kotlinx.coroutines.flow.MutableStateFlow(false)).collectAsState()
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "agnostic-LoRa-Net (BLE)",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        "Attach over BLE to an agnostic-LoRa-Net node (ALN-…) that "
-                            + "carries your traffic into its LoRa mesh. Still in "
-                            + "development — enabling it shows the connect option under "
-                            + "Connection.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                androidx.compose.material3.Switch(
-                    checked = agnLoraEnabledPref,
-                    onCheckedChange = { service?.prefs?.setAgnosticLoraEnabled(it) },
-                )
-            }
         }
 
         if (route == SettingsRoute.Appearance) Section("Appearance") {
@@ -1752,7 +1604,6 @@ private fun transportKindLabel(kind: io.github.thatsfguy.reticulum.engine.Reticu
         io.github.thatsfguy.reticulum.engine.ReticulumEngine.TransportKind.BtClassic  -> "BT Classic"
         io.github.thatsfguy.reticulum.engine.ReticulumEngine.TransportKind.Tcp        -> "TCP"
         io.github.thatsfguy.reticulum.engine.ReticulumEngine.TransportKind.Usb        -> "USB"
-        io.github.thatsfguy.reticulum.engine.ReticulumEngine.TransportKind.AgnosticLora -> "AgnLoRa"
         io.github.thatsfguy.reticulum.engine.ReticulumEngine.TransportKind.KissTcp    -> "KISS TNC"
         null                                                                          -> "—"
     }
@@ -1866,79 +1717,7 @@ private fun savedNodeSubtitle(node: SavedNode): String = when (node.kind) {
     ConnectionMemory.KIND_BLE -> "BLE · ${node.address}"
     ConnectionMemory.KIND_BT_CLASSIC -> "Bluetooth · ${node.address}"
     ConnectionMemory.KIND_TCP -> "TCP · ${node.address}:${node.port ?: ""}"
-    ConnectionMemory.KIND_AGNOSTIC_LORA -> "AgnLoRa · ${node.address}"
     else -> node.address
-}
-
-/**
- * BLE-only NUS scan dialog, parameterised by [kind] (the discriminator on
- * the advertised-name prefix). Used by the agnostic-LoRa connect flow; the
- * unified RNode + Bluetooth-Classic picker is [AddNodeDialog].
- */
-@Composable
-private fun BleScanDialog(
-    onPick: (DiscoveredDevice) -> Unit,
-    onDismiss: () -> Unit,
-    kind: BleScanKind = BleScanKind.RNode,
-) {
-    val context = LocalContext.current
-    var devices by remember { mutableStateOf<List<DiscoveredDevice>>(emptyList()) }
-
-    androidx.compose.runtime.LaunchedEffect(kind) {
-        BleScanner.scan(context, kind).collectLatest { devices = it }
-    }
-
-    val title = when (kind) {
-        BleScanKind.RNode   -> "Scan for RNode (Nordic UART)"
-        BleScanKind.AgnLoRa -> "Scan for AgnLoRa node"
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column {
-                if (devices.isEmpty()) {
-                    Text(
-                        "Scanning… If your node doesn't show up, make sure it's powered on, " +
-                            "in range, and (for BLE) paired with this phone.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                } else {
-                    Box(Modifier.fillMaxWidth().height(280.dp)) {
-                        LazyColumn(Modifier.fillMaxSize()) {
-                            items(devices, key = { it.address }) { dev ->
-                                Row(
-                                    Modifier.fillMaxWidth().clickable { onPick(dev) }.padding(vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(
-                                            dev.name?.takeIf { it.isNotBlank() } ?: "(unnamed)",
-                                            style = MaterialTheme.typography.titleMedium,
-                                        )
-                                        Text(
-                                            dev.address,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    Text(
-                                        "${dev.rssi} dBm",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
 }
 
 /**

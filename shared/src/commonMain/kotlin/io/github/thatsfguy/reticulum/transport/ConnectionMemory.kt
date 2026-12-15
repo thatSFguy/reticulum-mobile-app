@@ -38,26 +38,10 @@ sealed interface ConnectionMemory {
         override val kind: String get() = KIND_TCP
     }
 
-    /** An agnostic-LoRa-Net node over BLE-NUS. [address] is the BLE MAC
-     *  (authoritative for reconnect); [name] is the `ALN-…` advertised name
-     *  (a friendly name or first-8-hex label — a display hint, not the node
-     *  id); [uplinkNodeId] is the *optional* static fallback/gateway node
-     *  (full 32-hex id) —
-     *  routing is identity-addressed via the mesh directory, so a blank
-     *  uplink is the normal configuration. */
-    data class AgnosticLora(
-        val address: String,
-        val name: String?,
-        val uplinkNodeId: String?,
-    ) : ConnectionMemory {
-        override val kind: String get() = KIND_AGNOSTIC_LORA
-    }
-
     companion object {
         const val KIND_BLE = "ble"
         const val KIND_BT_CLASSIC = "btclassic"
         const val KIND_TCP = "tcp"
-        const val KIND_AGNOSTIC_LORA = "agnosticlora"
 
         /**
          * Resolve the transport to auto-reconnect on launch from the
@@ -81,9 +65,6 @@ sealed interface ConnectionMemory {
             btClassicName: String?,
             tcpHost: String?,
             tcpPort: Int?,
-            agnosticLoraAddress: String? = null,
-            agnosticLoraName: String? = null,
-            agnosticLoraUplink: String? = null,
         ): ConnectionMemory? {
             if (!autoReconnect) return null
             return resolveOne(
@@ -91,7 +72,6 @@ sealed interface ConnectionMemory {
                 bleAddress, bleName,
                 btClassicAddress, btClassicName,
                 tcpHost, tcpPort,
-                agnosticLoraAddress, agnosticLoraName, agnosticLoraUplink,
             )
         }
 
@@ -100,7 +80,7 @@ sealed interface ConnectionMemory {
          * start — the multi-transport counterpart of [resolve].
          *
          * The app supports several simultaneous attachments (e.g. TCP +
-         * agnostic-LoRa-Net at once); each [kinds] entry is folded through
+         * a BLE RNode at once); each [kinds] entry is folded through
          * the same per-kind validation as [resolve], and any that don't
          * resolve (off, unknown, or malformed params) are dropped. Returns
          * an empty list when [autoReconnect] is off or nothing resolves —
@@ -120,9 +100,6 @@ sealed interface ConnectionMemory {
             btClassicName: String?,
             tcpHost: String?,
             tcpPort: Int?,
-            agnosticLoraAddress: String? = null,
-            agnosticLoraName: String? = null,
-            agnosticLoraUplink: String? = null,
         ): List<ConnectionMemory> {
             if (!autoReconnect) return emptyList()
             return kinds.mapNotNull { kind ->
@@ -131,7 +108,6 @@ sealed interface ConnectionMemory {
                     bleAddress, bleName,
                     btClassicAddress, btClassicName,
                     tcpHost, tcpPort,
-                    agnosticLoraAddress, agnosticLoraName, agnosticLoraUplink,
                 )
             }
         }
@@ -145,9 +121,6 @@ sealed interface ConnectionMemory {
             btClassicName: String?,
             tcpHost: String?,
             tcpPort: Int?,
-            agnosticLoraAddress: String?,
-            agnosticLoraName: String?,
-            agnosticLoraUplink: String?,
         ): ConnectionMemory? = when (kind) {
             KIND_BLE ->
                 bleAddress?.takeIf { it.isNotBlank() }
@@ -162,15 +135,6 @@ sealed interface ConnectionMemory {
                     Tcp(tcpHost, tcpPort)
                 } else {
                     null
-                }
-
-            KIND_AGNOSTIC_LORA ->
-                agnosticLoraAddress?.takeIf { it.isNotBlank() }?.let {
-                    AgnosticLora(
-                        it,
-                        agnosticLoraName?.ifBlank { null },
-                        agnosticLoraUplink?.ifBlank { null },
-                    )
                 }
 
             else -> null

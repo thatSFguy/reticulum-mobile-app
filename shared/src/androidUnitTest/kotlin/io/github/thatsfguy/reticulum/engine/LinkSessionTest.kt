@@ -557,8 +557,8 @@ class LinkSessionTest {
         // delivered — correct math is the LOWEST slot index in the REQ,
         // per RNS/Resource.py:865 nextRequestBatch starting from
         // consecutive_completed_height). The served signal makes the
-        // bar tick per part between REQ rounds (5-12+ s apart at ALN
-        // pacing). Re-served parts must NOT advance either signal —
+        // bar tick per part between REQ rounds (5-12+ s apart on
+        // slow LoRa). Re-served parts must NOT advance either signal —
         // stall recovery re-serves aggressively on lossy links, and
         // counting raw emissions overshoots the bar and inflates the
         // rate readout. A frozen bar during re-requests is honest.

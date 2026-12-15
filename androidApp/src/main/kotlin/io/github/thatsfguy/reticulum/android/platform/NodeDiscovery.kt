@@ -52,7 +52,7 @@ object NodeDiscovery {
         val bondedAddrs = bonded.mapTo(HashSet()) { it.address.uppercase() }
 
         emitAll(
-            BleScanner.scan(context, BleScanKind.RNode)
+            BleScanner.scan(context)
                 // Seed an empty BLE list so the bonded-only Classic
                 // devices show immediately, before (or even without) any
                 // BLE advertisement arriving.

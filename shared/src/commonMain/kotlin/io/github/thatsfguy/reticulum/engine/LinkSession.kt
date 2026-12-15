@@ -738,7 +738,7 @@ class LinkSession internal constructor(
                 )
             )
             chunksSentThisSegment++
-            // Progress UX per first-time-served part. At ALN pacing a
+            // Progress UX per first-time-served part. On slow LoRa a
             // REQ round is 5-12+ s apart — without this the bar only
             // moves per round and looks hung in between. Re-serves
             // (loss recovery) intentionally don't tick: the bar and

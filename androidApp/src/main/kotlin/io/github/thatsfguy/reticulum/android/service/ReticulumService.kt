@@ -26,7 +26,6 @@ import io.github.thatsfguy.reticulum.android.storage.rrcRoomKey
 import io.github.thatsfguy.reticulum.engine.IdentityCard
 import io.github.thatsfguy.reticulum.engine.ReticulumEngine
 import io.github.thatsfguy.reticulum.engine.RrcEvent
-import io.github.thatsfguy.reticulum.platform.AgnosticLoraBleTransport
 import io.github.thatsfguy.reticulum.platform.AndroidCryptoProvider
 import io.github.thatsfguy.reticulum.platform.BleTransport
 import io.github.thatsfguy.reticulum.platform.BtClassicTransport
@@ -121,12 +120,6 @@ class ReticulumService : Service() {
             }
         }
     }
-
-    /** The agnostic-LoRa node the app is currently attached to (32-hex),
-     *  learned from the register-ack/heartbeat after connect; null when not
-     *  attached. Display-only (Settings) — routing is via the directory. */
-    private val _agnosticLoraNodeId = MutableStateFlow<String?>(null)
-    val agnosticLoraNodeId: StateFlow<String?> = _agnosticLoraNodeId.asStateFlow()
 
     val connection: StateFlow<ReticulumEngine.ConnectionState> get() = engine.connection
     val connections: StateFlow<List<ReticulumEngine.ConnectionState>> get() = engine.connections
@@ -331,15 +324,6 @@ class ReticulumService : Service() {
                 val port = intent.getIntExtra(EXTRA_TCP_PORT, 0)
                 if (host.isNullOrEmpty() || port <= 0) stopSelf() else startKissTcp(host, port)
             }
-            ACTION_CONNECT_AGNOSTIC_LORA -> {
-                val address = intent.getStringExtra(EXTRA_AGNOSTIC_LORA_ADDRESS)
-                val name    = intent.getStringExtra(EXTRA_AGNOSTIC_LORA_NAME)
-                // Optional fallback pin — identity addressing via the mesh
-                // directory is the normal mode, so a missing uplink is fine.
-                val uplink  = intent.getStringExtra(EXTRA_AGNOSTIC_LORA_UPLINK)
-                if (address.isNullOrEmpty()) stopSelf()
-                else startAgnosticLora(address, name, uplink)
-            }
             ACTION_CONNECT_USB -> {
                 val deviceName = intent.getStringExtra(EXTRA_USB_DEVICE_NAME)
                 if (deviceName.isNullOrEmpty()) stopSelf() else startUsb(deviceName)
@@ -375,7 +359,6 @@ class ReticulumService : Service() {
         val preferConnectedDevice = when (action) {
             ACTION_CONNECT_BLE,
             ACTION_CONNECT_BTCLASSIC,
-            ACTION_CONNECT_AGNOSTIC_LORA,
             ACTION_RESTORE -> true
             else -> false
         }
@@ -471,98 +454,6 @@ class ReticulumService : Service() {
                     engine.logExternal(
                         if (bleWoke) "BLE: saw advertisement, reconnecting"
                         else "BLE: backoff elapsed, retrying",
-                    )
-                    delayMs = (delayMs * 2).coerceAtMost(RECONNECT_WIDE_CAP_MS)
-                }
-            }
-        }
-    }
-
-    private fun startAgnosticLora(address: String, name: String?, uplink: String?) {
-        val kind = ReticulumEngine.TransportKind.AgnosticLora
-        if (!transportEnabled(kind)) {
-            engine.logExternal("AgnLoRa: transport disabled in Settings — not connecting")
-            return
-        }
-        if (!BlePermissions.allGranted(this)) {
-            updateServiceNotification("Reticulum — BLE permissions missing")
-            return
-        }
-        cancelConnect(kind)
-        markPending(kind)
-        _agnosticLoraNodeId.value = null // cleared until the new session learns it
-        // Persist eagerly so the node survives a restart even if the first
-        // connect fails — same as the other supervisors. Reconnect keys on
-        // the MAC; the name is a "Last:" display hint, the uplink an
-        // optional fallback pin.
-        preferences.setLastAgnosticLora(address, name, uplink)
-        connectJobs[kind] = scope.launch {
-            // Same exponential-backoff + event-driven reconnect as the RNode
-            // BLE supervisor. No radio-config push — the agnostic-LoRa node
-            // drives its own SX1262; we just attach to its tunnel.
-            var delayMs = 1_000L
-            // Our directory id: the 16-byte lxmf.delivery destination hash.
-            // Identity addressing (`register`/`resolve`/`dirdump`) replaces
-            // the static uplink pin — see AgnosticLoraRouter.
-            val selfDestHex = engine.ourDestHash().toHex()
-            while (true) {
-                // Declared outside the try so cleanup hits the local
-                // reference even if cancellation lands before the
-                // currentTransports assignment (see the BLE supervisor note).
-                var transport: AgnosticLoraBleTransport? = null
-                try {
-                    engine.logExternal(
-                        "AgnLoRa: connecting to $address " +
-                            (if (uplink.isNullOrBlank()) "(directory addressing)" else "(fallback uplink $uplink)"),
-                    )
-                    val device = AgnosticLoraBleTransport.deviceByAddress(this@ReticulumService, address)
-                    transport = AgnosticLoraBleTransport(
-                        context = this@ReticulumService,
-                        device = device,
-                        scope = scope,
-                        selfDestHashHex = selfDestHex,
-                        uplinkNodeId = uplink,
-                        crypto = AndroidCryptoProvider(),
-                        logger = { line -> engine.logExternal(line) },
-                        onAttachedNode = { node -> _agnosticLoraNodeId.value = node },
-                    )
-                    transport.connect()
-
-                    currentTransports[kind] = transport
-                    engine.attach(transport, kind)
-                    engine.ensureIdentity()
-                    preferences.addLastTransportKind(ConnectionMemory.KIND_AGNOSTIC_LORA)
-                    refreshNotification()
-                    delayMs = 1_000L
-                    transport.state.collect { st ->
-                        if (st == io.github.thatsfguy.reticulum.transport.TransportState.Disconnected ||
-                            st == io.github.thatsfguy.reticulum.transport.TransportState.Error) {
-                            throw IllegalStateException("AgnLoRa transport ended: $st")
-                        }
-                    }
-                } catch (t: Throwable) {
-                    engine.logExternal("transport error (AgnLoRa): ${t::class.simpleName}: ${t.message}")
-                    if (currentTransports[kind] === transport) {
-                        engine.detach(kind)
-                        currentTransports.remove(kind)
-                    }
-                    runCatching { transport?.disconnect() }
-                    // A bad node id / dest hash is a config error, not a
-                    // transient — don't spin reconnecting against it.
-                    if (t is IllegalArgumentException) {
-                        engine.logExternal("AgnLoRa: ${t.message} — stopping (check the fallback node id in Settings)")
-                        if (currentTransports[kind] === transport) currentTransports.remove(kind)
-                        unmarkPending(kind)
-                        refreshNotification()
-                        return@launch
-                    }
-                    refreshNotification(prefix = "Reticulum — AgnLoRa reconnecting (waiting for node)")
-                    val bleWoke = BtReconnectSignals.awaitBleAdvertisement(
-                        this@ReticulumService, address, timeoutMs = delayMs,
-                    )
-                    engine.logExternal(
-                        if (bleWoke) "AgnLoRa: saw advertisement, reconnecting"
-                        else "AgnLoRa: backoff elapsed, retrying",
                     )
                     delayMs = (delayMs * 2).coerceAtMost(RECONNECT_WIDE_CAP_MS)
                 }
@@ -880,7 +771,6 @@ class ReticulumService : Service() {
         connectJobs.values.forEach { it.cancel() }
         connectJobs.clear()
         _pendingKindsState.value = emptySet()
-        _agnosticLoraNodeId.value = null
         engine.detach(null)
         // Explicit global Disconnect — forget the auto-reconnect target
         // so a relaunch honours the user deliberately going offline.
@@ -895,7 +785,6 @@ class ReticulumService : Service() {
     private fun disconnectKind(kind: ReticulumEngine.TransportKind) {
         cancelConnect(kind)
         unmarkPending(kind)
-        if (kind == ReticulumEngine.TransportKind.AgnosticLora) _agnosticLoraNodeId.value = null
         engine.detach(kind)
         val transport = currentTransports.remove(kind)
         if (transport != null) {
@@ -914,7 +803,7 @@ class ReticulumService : Service() {
      * [ACTION_RESTORE] intent from [restoreLastConnection] (MainActivity,
      * on launch).
      *
-     * Restores all remembered kinds (e.g. TCP + agnostic-LoRa-Net at
+     * Restores all remembered kinds (e.g. TCP + a BLE RNode at
      * once), not just the last one connected — each `start*` spins up its
      * own independent reconnect supervisor. A no-op on a warm start (a
      * transport is already live or connecting). When auto-reconnect is
@@ -943,13 +832,6 @@ class ReticulumService : Service() {
                     engine.logExternal("restore: reconnecting last TCP node ${mem.host}:${mem.port}")
                     startTcp(mem.host, mem.port)
                 }
-                is ConnectionMemory.AgnosticLora -> {
-                    engine.logExternal(
-                        "restore: reconnecting last AgnLoRa node ${mem.address}" +
-                            (mem.uplinkNodeId?.let { " (fallback uplink $it)" } ?: " (directory addressing)"),
-                    )
-                    startAgnosticLora(mem.address, mem.name, mem.uplinkNodeId)
-                }
             }
         }
     }
@@ -961,7 +843,6 @@ class ReticulumService : Service() {
         ReticulumEngine.TransportKind.Ble -> ConnectionMemory.KIND_BLE
         ReticulumEngine.TransportKind.BtClassic -> ConnectionMemory.KIND_BT_CLASSIC
         ReticulumEngine.TransportKind.Tcp -> ConnectionMemory.KIND_TCP
-        ReticulumEngine.TransportKind.AgnosticLora -> ConnectionMemory.KIND_AGNOSTIC_LORA
         else -> null
     }
 
@@ -990,11 +871,6 @@ class ReticulumService : Service() {
         ReticulumEngine.TransportKind.Tcp -> preferences.tcpEnabled.value
         ReticulumEngine.TransportKind.Usb -> preferences.usbEnabled.value
         ReticulumEngine.TransportKind.KissTcp -> preferences.kissTcpEnabled.value
-        // ALN is a BLE-NUS tunnel, so it rides on Bluetooth LE — the BLE
-        // toggle gates it too. Turning BLE off stops every Bluetooth-LE path,
-        // ALN included; it also needs its own agnosticLoraEnabled opt-in.
-        ReticulumEngine.TransportKind.AgnosticLora ->
-            preferences.agnosticLoraEnabled.value && preferences.bleEnabled.value
     }
 
     suspend fun sendMessage(
@@ -1327,7 +1203,6 @@ class ReticulumService : Service() {
         ReticulumEngine.TransportKind.BtClassic -> "BT Classic"
         ReticulumEngine.TransportKind.Tcp       -> "TCP"
         ReticulumEngine.TransportKind.Usb       -> "USB"
-        ReticulumEngine.TransportKind.AgnosticLora -> "AgnLoRa"
         ReticulumEngine.TransportKind.KissTcp -> "KISS TNC"
     }
 
@@ -1494,7 +1369,6 @@ class ReticulumService : Service() {
         const val ACTION_CONNECT_BLE        = "io.github.thatsfguy.reticulum.CONNECT_BLE"
         const val ACTION_CONNECT_BTCLASSIC  = "io.github.thatsfguy.reticulum.CONNECT_BTCLASSIC"
         const val ACTION_CONNECT_TCP        = "io.github.thatsfguy.reticulum.CONNECT_TCP"
-        const val ACTION_CONNECT_AGNOSTIC_LORA = "io.github.thatsfguy.reticulum.CONNECT_AGNOSTIC_LORA"
         const val ACTION_CONNECT_USB        = "io.github.thatsfguy.reticulum.CONNECT_USB"
         const val ACTION_CONNECT_KISS_TCP   = "io.github.thatsfguy.reticulum.CONNECT_KISS_TCP"
         const val ACTION_USB_PERMISSION     = "io.github.thatsfguy.reticulum.USB_PERMISSION"
@@ -1507,9 +1381,6 @@ class ReticulumService : Service() {
         const val EXTRA_BT_CLASSIC_NAME     = "bt_classic_name"
         const val EXTRA_TCP_HOST            = "tcp_host"
         const val EXTRA_TCP_PORT            = "tcp_port"
-        const val EXTRA_AGNOSTIC_LORA_ADDRESS = "agnostic_lora_address"
-        const val EXTRA_AGNOSTIC_LORA_NAME    = "agnostic_lora_name"
-        const val EXTRA_AGNOSTIC_LORA_UPLINK  = "agnostic_lora_uplink"
         const val EXTRA_USB_DEVICE_NAME       = "usb_device_name"
         const val EXTRA_DISCONNECT_KIND     = "disconnect_kind"
         const val EXTRA_OPEN_CONTACT        = "open_contact"
@@ -1579,16 +1450,6 @@ class ReticulumService : Service() {
                 action = ACTION_CONNECT_KISS_TCP
                 putExtra(EXTRA_TCP_HOST, host)
                 putExtra(EXTRA_TCP_PORT, port)
-            }
-            context.startForegroundService(i)
-        }
-
-        fun connectAgnosticLora(context: Context, address: String, name: String?, uplink: String?) {
-            val i = Intent(context, ReticulumService::class.java).apply {
-                action = ACTION_CONNECT_AGNOSTIC_LORA
-                putExtra(EXTRA_AGNOSTIC_LORA_ADDRESS, address)
-                if (!uplink.isNullOrBlank()) putExtra(EXTRA_AGNOSTIC_LORA_UPLINK, uplink)
-                if (!name.isNullOrEmpty()) putExtra(EXTRA_AGNOSTIC_LORA_NAME, name)
             }
             context.startForegroundService(i)
         }

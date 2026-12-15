@@ -54,7 +54,6 @@ xcodebuild -project iosApp.xcodeproj \
 ## Platform limits (not gaps — iOS forbids these)
 
 - **Bluetooth Classic / RFCOMM** and **USB-serial** RNode connections — iOS restricts both to MFi-certified accessories. iOS supports **BLE + TCP** transports only.
-- **Agnostic-LoRa-Net (ALN) BLE tunnel** — Android-only.
 - **Persistent background mesh listening** — wired (`bluetooth-central` background mode + state restoration) but the `CBCentralManagerOptionRestoreIdentifierKey` path crashes free-dev-signed AltStore-resigned builds (entitlement mismatch); it's enabled only for TestFlight / App Store signing. See the root README parity table.
 - **Voice clips** — inbound Codec2 clips (e.g. Sideband-over-LoRa) are shown as "unsupported codec"; only Opus is decoded. Voice record/playback is code-complete + CI-green but **still needs on-device verification** (mic capture, playback, Opus interop with a real peer).
 

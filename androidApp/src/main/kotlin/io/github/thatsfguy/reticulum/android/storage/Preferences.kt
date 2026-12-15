@@ -26,6 +26,23 @@ class Preferences(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
+    init {
+        // Runs before any field below loads: drop what the removed
+        // agnostic-LoRa transport stored (a node's MAC and name among it).
+        purgeRemovedTransport()
+    }
+
+    private fun purgeRemovedTransport() {
+        val stale = REMOVED_TRANSPORT_KEYS.filter { prefs.contains(it) }
+        val kinds = prefs.getStringSet(KEY_LAST_TRANSPORT_KINDS, null)
+        val hasKind = kinds != null && REMOVED_TRANSPORT_KIND in kinds
+        if (stale.isEmpty() && !hasKind) return
+        prefs.edit().apply {
+            stale.forEach { remove(it) }
+            if (hasKind) putStringSet(KEY_LAST_TRANSPORT_KINDS, kinds.orEmpty() - REMOVED_TRANSPORT_KIND)
+        }.apply()
+    }
+
     private val _displayName = MutableStateFlow(prefs.getString(KEY_DISPLAY_NAME, DEFAULT_DISPLAY_NAME) ?: DEFAULT_DISPLAY_NAME)
     val displayName: StateFlow<String> = _displayName.asStateFlow()
 
@@ -72,26 +89,11 @@ class Preferences(context: Context) {
     private val _bleName = MutableStateFlow(prefs.getString(KEY_BLE_NAME, "") ?: "")
     val bleName: StateFlow<String> = _bleName.asStateFlow()
 
-    /** Last-connected agnostic-LoRa-Net node over BLE. [agnosticLoraAddress]
-     *  is the BLE MAC; [agnosticLoraName] the `ALN-…` advertised name (a
-     *  friendly name or first-8-hex label — a display hint, not the node id);
-     *  [agnosticLoraUplink] the mesh node id outbound packets are tunnelled
-     *  toward (the BLE equivalent of a TCP host:port). All three are needed
-     *  to rebuild the transport on reconnect. */
-    private val _agnosticLoraAddress = MutableStateFlow(prefs.getString(KEY_AGNOSTIC_LORA_ADDRESS, "") ?: "")
-    val agnosticLoraAddress: StateFlow<String> = _agnosticLoraAddress.asStateFlow()
-
-    private val _agnosticLoraName = MutableStateFlow(prefs.getString(KEY_AGNOSTIC_LORA_NAME, "") ?: "")
-    val agnosticLoraName: StateFlow<String> = _agnosticLoraName.asStateFlow()
-
-    private val _agnosticLoraUplink = MutableStateFlow(prefs.getString(KEY_AGNOSTIC_LORA_UPLINK, "") ?: "")
-    val agnosticLoraUplink: StateFlow<String> = _agnosticLoraUplink.asStateFlow()
-
     /** Which transports last reached the Connected state — a set of
-     *  [ConnectionMemory.KIND_BLE] / `KIND_BT_CLASSIC` / `KIND_TCP` /
-     *  `KIND_AGNOSTIC_LORA`, empty when the user is deliberately offline.
+     *  [ConnectionMemory.KIND_BLE] / `KIND_BT_CLASSIC` / `KIND_TCP`,
+     *  empty when the user is deliberately offline.
      *  A *set* (not a single value) so simultaneous attachments — e.g.
-     *  TCP + agnostic-LoRa-Net at once — all come back on a cold start
+     *  TCP + a BLE RNode at once — all come back on a cold start
      *  instead of only the last one connected. Drives the cold-start
      *  auto-reconnect; see [resolveConnectionMemories]. */
     private val _lastTransportKinds = MutableStateFlow(loadLastTransportKinds())
@@ -410,26 +412,13 @@ class Preferences(context: Context) {
         _nomadSearchNode.value = value
     }
 
-    /** Whether the agnostic-LoRa-Net (ALN) BLE transport is exposed in
-     *  Settings → Connection. Off by default — the ALN integration isn't
-     *  released yet, so its connect UI stays hidden behind this opt-in
-     *  toggle in the Optional features section. */
-    private val _agnosticLoraEnabled = MutableStateFlow(prefs.getBoolean(KEY_AGNOSTIC_LORA_ENABLED, false))
-    val agnosticLoraEnabled: StateFlow<Boolean> = _agnosticLoraEnabled.asStateFlow()
-
-    fun setAgnosticLoraEnabled(value: Boolean) {
-        prefs.edit().putBoolean(KEY_AGNOSTIC_LORA_ENABLED, value).apply()
-        _agnosticLoraEnabled.value = value
-    }
-
     /** Per-transport enable switches. A disabled transport is never
      *  started: its scanner / socket / GATT never opens and its wire
      *  parser never sees a byte — so the runtime attack surface is only
      *  the transports this install actually uses. The three core
      *  transports default ON (no behaviour change for existing installs);
-     *  USB defaults OFF until its driver ships (issue #41). ALN keeps its
-     *  own [agnosticLoraEnabled] toggle above. Turn off the ones you don't
-     *  use in Settings → Connection → Transports. */
+     *  USB defaults OFF until its driver ships (issue #41). Turn off
+     *  the ones you don't use in Settings → Connection → Transports. */
     private val _bleEnabled = MutableStateFlow(prefs.getBoolean(KEY_BLE_ENABLED, true))
     val bleEnabled: StateFlow<Boolean> = _bleEnabled.asStateFlow()
     fun setBleEnabled(value: Boolean) {
@@ -599,25 +588,6 @@ class Preferences(context: Context) {
         addSavedNode(SavedNode(ConnectionMemory.KIND_BLE, trimmedAddress, null, trimmedName.ifBlank { null }))
     }
 
-    /** Persist the last-connected agnostic-LoRa-Net node. MAC is
-     *  authoritative; [name] is a display hint; [uplink] is the *optional*
-     *  static fallback node (identity addressing via the mesh directory is
-     *  the normal mode). No-ops on a blank MAC. */
-    fun setLastAgnosticLora(address: String, name: String?, uplink: String?) {
-        val trimmedAddress = address.trim()
-        val trimmedUplink = uplink?.trim().orEmpty()
-        if (trimmedAddress.isEmpty()) return
-        val trimmedName = name?.trim().orEmpty()
-        prefs.edit()
-            .putString(KEY_AGNOSTIC_LORA_ADDRESS, trimmedAddress)
-            .putString(KEY_AGNOSTIC_LORA_NAME, trimmedName)
-            .putString(KEY_AGNOSTIC_LORA_UPLINK, trimmedUplink)
-            .apply()
-        _agnosticLoraAddress.value = trimmedAddress
-        _agnosticLoraName.value = trimmedName
-        _agnosticLoraUplink.value = trimmedUplink
-    }
-
     /** Record that [kind] just reached Connected, so the next cold start
      *  can restore it. Additive — other already-remembered kinds stay,
      *  so simultaneous attachments all come back. Pass a
@@ -662,9 +632,6 @@ class Preferences(context: Context) {
         btClassicName = _btClassicName.value,
         tcpHost = _tcpHost.value,
         tcpPort = _tcpPort.value,
-        agnosticLoraAddress = _agnosticLoraAddress.value,
-        agnosticLoraName = _agnosticLoraName.value,
-        agnosticLoraUplink = _agnosticLoraUplink.value,
     )
 
     /** SPEC §4.7 announce stamp, kept across restarts so the ~2^25-hash
@@ -690,9 +657,13 @@ class Preferences(context: Context) {
         private const val KEY_BT_CLASSIC_NAME = "bt_classic_name"
         private const val KEY_BLE_ADDRESS = "ble_address"
         private const val KEY_BLE_NAME = "ble_name"
-        private const val KEY_AGNOSTIC_LORA_ADDRESS = "agnostic_lora_address"
-        private const val KEY_AGNOSTIC_LORA_NAME = "agnostic_lora_name"
-        private const val KEY_AGNOSTIC_LORA_UPLINK = "agnostic_lora_uplink"
+        // Left behind by the removed agnostic-LoRa transport; only ever
+        // referenced to delete them. See purgeRemovedTransport().
+        private const val REMOVED_TRANSPORT_KIND = "agnosticlora"
+        private val REMOVED_TRANSPORT_KEYS = listOf(
+            "agnostic_lora_address", "agnostic_lora_name",
+            "agnostic_lora_uplink", "agnostic_lora_enabled",
+        )
         // Legacy single-kind key, migrated into KEY_LAST_TRANSPORT_KINDS
         // by loadLastTransportKinds() and then removed. Kept only so the
         // migration can read the old value on upgrade.
@@ -714,7 +685,6 @@ class Preferences(context: Context) {
         private const val KEY_FIRST_LAUNCH_DONE = "first_launch_done"
         private const val KEY_NOMAD_ENABLED = "nomad_enabled"
         private const val KEY_NOMAD_SEARCH_NODE = "nomad_search_node"
-        private const val KEY_AGNOSTIC_LORA_ENABLED = "agnostic_lora_enabled"
         private const val KEY_BLE_ENABLED = "ble_enabled"
         private const val KEY_BT_CLASSIC_ENABLED = "bt_classic_enabled"
         private const val KEY_TCP_ENABLED = "tcp_enabled"

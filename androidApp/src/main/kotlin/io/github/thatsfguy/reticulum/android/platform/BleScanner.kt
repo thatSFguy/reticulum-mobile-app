@@ -9,7 +9,6 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.ParcelUuid
 import io.github.thatsfguy.reticulum.platform.BleTransport
-import io.github.thatsfguy.reticulum.transport.AgnosticLoraTunnel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -32,23 +31,12 @@ data class DiscoveredDevice(
     val rssi: Int,
 )
 
-/** Which class of NUS-speaking device the user is looking for. Both RNodes
- *  and agnostic-LoRa-Net nodes advertise the same Nordic UART Service UUID,
- *  so a service-UUID-only filter can't separate them. The discriminator is
- *  the advertised name prefix: agnostic-LoRa nodes are `ALN-<label>` (or the
- *  legacy `AgnLoRa-<8hex>`), RNodes are not. The name is a discovery filter
- *  only — the node id is read from the directory after connect, never here. */
-enum class BleScanKind { RNode, AgnLoRa }
-
 object BleScanner {
 
     /** Cold flow that emits the running set of discovered devices
-     *  matching [kind]. Cancelling collection stops the scan. */
+     *  so far. Cancelling collection stops the scan. */
     @SuppressLint("MissingPermission")
-    fun scan(
-        context: Context,
-        kind: BleScanKind = BleScanKind.RNode,
-    ): Flow<List<DiscoveredDevice>> = callbackFlow {
+    fun scan(context: Context): Flow<List<DiscoveredDevice>> = callbackFlow {
         val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         val scanner = mgr.adapter?.bluetoothLeScanner
         if (scanner == null) {
@@ -62,19 +50,9 @@ object BleScanner {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val dev = result.device ?: return
                 val displayName = dev.name ?: result.scanRecord?.deviceName
-                // RNodes and agnostic-LoRa nodes both pass the NUS service
-                // filter; discriminate by the `AgnLoRa-` name prefix. Keep
-                // nameless devices in BOTH kinds — some firmwares emit their
-                // name only in the SCAN_RESPONSE packet or post-connect, so
-                // the first onScanResult for an unbonded device often arrives
-                // with name=null and the platform dedupes later callbacks.
-                val isAgnLora = AgnosticLoraTunnel.isAdvertisedName(displayName)
-                val nameless = displayName.isNullOrBlank()
-                val matches = when (kind) {
-                    BleScanKind.AgnLoRa -> isAgnLora || nameless
-                    BleScanKind.RNode   -> !isAgnLora
-                }
-                if (!matches) return
+                // Keep nameless devices — some firmwares emit their name only
+                // in the SCAN_RESPONSE packet or post-connect, so the first
+                // onScanResult for an unbonded device often has name=null.
                 seen[dev.address] = DiscoveredDevice(
                     name = displayName,
                     address = dev.address,

@@ -22,9 +22,6 @@ class ConnectionMemoryTest {
         btClassicName: String? = null,
         tcpHost: String? = null,
         tcpPort: Int? = null,
-        agnosticLoraAddress: String? = null,
-        agnosticLoraName: String? = null,
-        agnosticLoraUplink: String? = null,
     ) = ConnectionMemory.resolve(
         autoReconnect = autoReconnect,
         kind = kind,
@@ -34,9 +31,6 @@ class ConnectionMemoryTest {
         btClassicName = btClassicName,
         tcpHost = tcpHost,
         tcpPort = tcpPort,
-        agnosticLoraAddress = agnosticLoraAddress,
-        agnosticLoraName = agnosticLoraName,
-        agnosticLoraUplink = agnosticLoraUplink,
     )
 
     @Test
@@ -109,43 +103,6 @@ class ConnectionMemoryTest {
         assertNull(resolve(kind = "tcp", tcpHost = "h", tcpPort = null))
     }
 
-    @Test
-    fun agnosticLoraResolvesWithAddressAndUplink() {
-        val m = resolve(
-            kind = "agnosticlora",
-            agnosticLoraAddress = "AA:BB:CC:DD:EE:FF",
-            agnosticLoraName = "ALN-kitchen", // adv name: friendly label, not the id
-            agnosticLoraUplink = "9828F51B9828F51B9828F51B9828F51B",
-        ) as ConnectionMemory.AgnosticLora
-        assertEquals("AA:BB:CC:DD:EE:FF", m.address)
-        assertEquals("ALN-kitchen", m.name)
-        assertEquals("9828F51B9828F51B9828F51B9828F51B", m.uplinkNodeId)
-    }
-
-    @Test
-    fun agnosticLoraWithoutAddressYieldsNull() {
-        // The MAC is required; the uplink is an optional fallback pin
-        // (routing is identity-addressed via the directory).
-        assertNull(resolve(kind = "agnosticlora", agnosticLoraAddress = "", agnosticLoraUplink = "9828F51B9828F51B9828F51B9828F51B"))
-        assertNull(resolve(kind = "agnosticlora", agnosticLoraAddress = null, agnosticLoraUplink = "9828F51B9828F51B9828F51B9828F51B"))
-    }
-
-    @Test
-    fun agnosticLoraBlankUplinkNormalizesToNull() {
-        val m = resolve(
-            kind = "agnosticlora",
-            agnosticLoraAddress = "AA:BB",
-            agnosticLoraUplink = "",
-        ) as ConnectionMemory.AgnosticLora
-        assertNull(m.uplinkNodeId)
-        val m2 = resolve(
-            kind = "agnosticlora",
-            agnosticLoraAddress = "AA:BB",
-            agnosticLoraUplink = null,
-        ) as ConnectionMemory.AgnosticLora
-        assertNull(m2.uplinkNodeId)
-    }
-
     // ---- resolveAll: the multi-transport cold-start restore -----------
 
     private fun resolveAll(
@@ -157,9 +114,6 @@ class ConnectionMemoryTest {
         btClassicName: String? = null,
         tcpHost: String? = null,
         tcpPort: Int? = null,
-        agnosticLoraAddress: String? = null,
-        agnosticLoraName: String? = null,
-        agnosticLoraUplink: String? = null,
     ) = ConnectionMemory.resolveAll(
         autoReconnect = autoReconnect,
         kinds = kinds,
@@ -169,25 +123,34 @@ class ConnectionMemoryTest {
         btClassicName = btClassicName,
         tcpHost = tcpHost,
         tcpPort = tcpPort,
-        agnosticLoraAddress = agnosticLoraAddress,
-        agnosticLoraName = agnosticLoraName,
-        agnosticLoraUplink = agnosticLoraUplink,
     )
 
     @Test
     fun resolveAllRestoresEverySimultaneousTransport() {
-        // The bug this fixes: TCP + agnostic-LoRa-Net connected at once
-        // must BOTH come back, not just the last one connected.
+        // The bug this fixes: TCP + a BLE RNode connected at once must
+        // BOTH come back, not just the last one connected.
         val resolved = resolveAll(
-            kinds = setOf(ConnectionMemory.KIND_TCP, ConnectionMemory.KIND_AGNOSTIC_LORA),
+            kinds = setOf(ConnectionMemory.KIND_TCP, ConnectionMemory.KIND_BLE),
             tcpHost = "rns.example.net",
             tcpPort = 7822,
-            agnosticLoraAddress = "AA:BB:CC:DD:EE:FF",
-            agnosticLoraName = "ALN-kitchen",
+            bleAddress = "AA:BB:CC:DD:EE:FF",
+            bleName = "RNode 1234",
         )
         assertEquals(2, resolved.size)
         assertTrue(resolved.contains(ConnectionMemory.Tcp("rns.example.net", 7822)))
-        assertTrue(resolved.contains(ConnectionMemory.AgnosticLora("AA:BB:CC:DD:EE:FF", "ALN-kitchen", null)))
+        assertTrue(resolved.contains(ConnectionMemory.Ble("AA:BB:CC:DD:EE:FF", "RNode 1234")))
+    }
+
+    @Test
+    fun resolveAllDropsKindFromRemovedTransport() {
+        // An upgraded install can still remember "agnosticlora", a
+        // transport the app no longer has. It is skipped; TCP survives.
+        val resolved = resolveAll(
+            kinds = setOf("agnosticlora", ConnectionMemory.KIND_TCP),
+            tcpHost = "h",
+            tcpPort = 7822,
+        )
+        assertEquals(listOf(ConnectionMemory.Tcp("h", 7822)), resolved)
     }
 
     @Test
@@ -220,6 +183,5 @@ class ConnectionMemoryTest {
         assertEquals(ConnectionMemory.KIND_BLE, ConnectionMemory.Ble("a", null).kind)
         assertEquals(ConnectionMemory.KIND_BT_CLASSIC, ConnectionMemory.BtClassic("a", null).kind)
         assertEquals(ConnectionMemory.KIND_TCP, ConnectionMemory.Tcp("h", 1).kind)
-        assertEquals(ConnectionMemory.KIND_AGNOSTIC_LORA, ConnectionMemory.AgnosticLora("a", null, "9828F51B9828F51B9828F51B9828F51B").kind)
     }
 }

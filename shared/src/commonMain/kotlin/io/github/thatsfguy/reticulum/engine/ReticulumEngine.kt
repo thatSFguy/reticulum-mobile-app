@@ -1261,7 +1261,7 @@ class ReticulumEngine(
      *   - [TransportKind.Tcp] internet hub: 60 min — at/above any hub's
      *     rate-limit (e.g. rns.michmesh.net = 15 min) so we stay clear of
      *     the grace/penalty edge on stricter hubs too.
-     *   - RF/LoRa (Ble/BtClassic/Usb/AgnosticLora): 60 min — no transport
+     *   - RF/LoRa (Ble/BtClassic/Usb): 60 min — no transport
      *     node enforcing limits here, but LoRa airtime is scarce so it's
      *     also conservative.
      *   - [TransportKind.KissTcp] software-modem TNC (modem73 etc.): RF —
@@ -1273,7 +1273,6 @@ class ReticulumEngine(
         TransportKind.Ble,
         TransportKind.BtClassic,
         TransportKind.Usb,
-        TransportKind.AgnosticLora,
         TransportKind.KissTcp -> 60 * 60_000L
     }
 
@@ -2069,7 +2068,7 @@ class ReticulumEngine(
      *  the same medium reports it. */
     private fun bitrateOf(kind: TransportKind): Double = when (kind) {
         TransportKind.Tcp -> LxmfRetrySchedule.TCP_BITRATE
-        TransportKind.KissTcp, TransportKind.AgnosticLora -> LxmfRetrySchedule.KISS_BITRATE
+        TransportKind.KissTcp -> LxmfRetrySchedule.KISS_BITRATE
         TransportKind.Ble, TransportKind.BtClassic, TransportKind.Usb -> LxmfRetrySchedule.loraBitrate(
             radioConfigProvider() ?: io.github.thatsfguy.reticulum.platform.RadioConfig()
         )
@@ -2190,8 +2189,8 @@ class ReticulumEngine(
         // pre-v0.1.47 timed out cleanly for 4-hop ALAYA and 6-hop
         // Cryptid_Node 2026-05-03 even when the path was known. Caller
         // can still pass an explicit override for tests / power users.
-        var proofTimeout = proofTimeoutMs ?: linkPatienceFor(destinationHash, dest.hopCount)
-        var responseTimeout = responseTimeoutMs ?: linkPatienceFor(destinationHash, dest.hopCount)
+        var proofTimeout = proofTimeoutMs ?: proofTimeoutForHops(dest.hopCount)
+        var responseTimeout = responseTimeoutMs ?: proofTimeoutForHops(dest.hopCount)
 
         // v0.1.66: try to reuse an existing ACTIVE link for this dest.
         // Saves LRPROOF round-trip on intra-node nav (index → about →
@@ -2225,8 +2224,8 @@ class ReticulumEngine(
         }
 
         dest = refreshRouteBeforeLink(dest)
-        proofTimeout = proofTimeoutMs ?: linkPatienceFor(destinationHash, dest.hopCount)
-        responseTimeout = responseTimeoutMs ?: linkPatienceFor(destinationHash, dest.hopCount)
+        proofTimeout = proofTimeoutMs ?: proofTimeoutForHops(dest.hopCount)
+        responseTimeout = responseTimeoutMs ?: proofTimeoutForHops(dest.hopCount)
 
         val targetSigPub = dest.publicKey.copyOfRange(32, 64)
         val (link, requestData) = Link.createInitiator(
@@ -2420,8 +2419,8 @@ class ReticulumEngine(
         }
         var dest = awaitDestinationWithKey(destinationHash)
         if (!hasAnyTransport()) error("No transport attached — connect on the Settings tab first")
-        var proofTimeout = proofTimeoutMs ?: linkPatienceFor(destinationHash, dest.hopCount)
-        var responseTimeout = responseTimeoutMs ?: linkPatienceFor(destinationHash, dest.hopCount)
+        var proofTimeout = proofTimeoutMs ?: proofTimeoutForHops(dest.hopCount)
+        var responseTimeout = responseTimeoutMs ?: proofTimeoutForHops(dest.hopCount)
 
         val pathHash = crypto.sha256(path.encodeToByteArray()).copyOfRange(0, 16)
 
@@ -2450,8 +2449,8 @@ class ReticulumEngine(
         // the shared plumbing is on the follow-up list once a third
         // fetcher emerges (e.g. /stream/, /api/).
         dest = refreshRouteBeforeLink(dest)
-        proofTimeout = proofTimeoutMs ?: linkPatienceFor(destinationHash, dest.hopCount)
-        responseTimeout = responseTimeoutMs ?: linkPatienceFor(destinationHash, dest.hopCount)
+        proofTimeout = proofTimeoutMs ?: proofTimeoutForHops(dest.hopCount)
+        responseTimeout = responseTimeoutMs ?: proofTimeoutForHops(dest.hopCount)
 
         val targetSigPub = dest.publicKey.copyOfRange(32, 64)
         val (link, requestData) = Link.createInitiator(
@@ -3103,9 +3102,6 @@ class ReticulumEngine(
      *  it regardless of hop count. 2× the ~5 min announce cadence. */
     private val AFFINITY_STALE_MS: Long = 10 * 60_000L
 
-    /** ×4 link-patience stretch for slow-PHY transports — see [linkPatienceFor]. */
-    private val SLOW_PHY_PATIENCE_MULTIPLIER: Long = 4L
-
     private val destAffinity: MutableMap<String, AffinityEntry> = mutableMapOf()
 
     /**
@@ -3224,24 +3220,6 @@ class ReticulumEngine(
                 MergedPath(existingHopCount, existingNextHop)
             }
         }
-    }
-
-    /**
-     * Hop-scaled link patience ([proofTimeoutForHops]), additionally
-     * stretched ×[SLOW_PHY_PATIENCE_MULTIPLIER] when [destHashHex]'s best
-     * path rides the agnostic-LoRa mesh. That PHY (SF11/BW250, ~0.8 kbit/s
-     * with node-side SAR+ARQ) measured a 24.6 s establishment RTT at
-     * hops=1 — the RNode/TCP-tuned 30 s window leaves no margin, and the
-     * resulting re-establish retries congest the channel so subsequent
-     * attempts starve (observed 2026-06-10, msg #206: attempt 1 proved in
-     * 24.6 s; attempts 2–4 got no LRPROOF at all). The mesh docs' own
-     * guidance: path setup ~117 s on this PHY, allow ≥300 s.
-     */
-    private fun linkPatienceFor(destHashHex: String, hopCount: Int): Long {
-        val base = proofTimeoutForHops(hopCount)
-        return if (destAffinity[destHashHex]?.kind == TransportKind.AgnosticLora) {
-            base * SLOW_PHY_PATIENCE_MULTIPLIER
-        } else base
     }
 
     /**
@@ -3537,10 +3515,8 @@ class ReticulumEngine(
                     // link.state, so a cached entry still reads ACTIVE
                     // and tryDeliverOverLink would "reuse" it after the
                     // transport comes back with fresh (empty) routing
-                    // state. Observed on the lora-net mesh: the stale
-                    // link's DEST_LINK DATA is unroutable AND
-                    // unresolvable (link ids aren't directory ids), so
-                    // the send wedged at "buffered … (0 wanted)" (BR-8).
+                    // state. The stale link's DEST_LINK DATA is then
+                    // unroutable and the send wedges.
                     val lxmfKeys = lxmfLinks.entries
                         .filter { it.value.linkIdHex in droppedLinkIds }
                         .map { it.key }
@@ -4735,7 +4711,7 @@ class ReticulumEngine(
         val tapSendMs = messageRepo.getById(msgId)?.timestamp ?: nowMs()
         val tapSendSeconds = tapSendMs / 1000.0
 
-        val dataProofTimeout = linkPatienceFor(dest.hash, dest.hopCount)
+        val dataProofTimeout = proofTimeoutForHops(dest.hopCount)
         // Resource send window. The receiver's EIFR-scaled watchdog can
         // legitimately take many minutes to converge on a slow LoRa
         // link (per-chunk airtime alone is 1-3 s × ~35 chunks × loss
@@ -4887,7 +4863,7 @@ class ReticulumEngine(
                     // when a transport detaches. The link must also still
                     // be pinned to an attached transport — detachOne
                     // removes the pin, so a missing linkKinds entry means
-                    // the link rode a transport that's gone (BR-8).
+                    // the link rode a transport that's gone.
                     it.session.link.state == io.github.thatsfguy.reticulum.link.LinkState.ACTIVE &&
                         linkKinds[it.linkIdHex]?.let { k -> transports[k] != null } == true
                 }
@@ -4926,8 +4902,8 @@ class ReticulumEngine(
             // if the data-proof below times out but the link is still
             // ACTIVE, the next attempt must resend on this proven link
             // (one packet) instead of burning a fresh ~25s handshake —
-            // on the slow-PHY mesh the re-establish retries were what
-            // congested the channel and starved attempts 2+.
+            // on a slow radio link, re-establish retries congest the
+            // channel and starve attempts 2+.
             sessionsLock.withLock {
                 lxmfLinks[dest.hash] = LxmfLink(session, session.link.linkId!!.toHex())
             }
@@ -4943,13 +4919,11 @@ class ReticulumEngine(
 
             // RTT-adaptive data-proof window. The link just measured its
             // own round trip, which tracks the channel's actual rate —
-            // the lora-net bench runs SF11 today (rtt ~24.6s) but is
-            // slated for SF7 (~2s, 16× faster), and the firmware agent's
-            // explicit guidance is "don't tune app timeouts to SF11
-            // permanently — make them adaptive or generous". 8×rtt+15s
+            // LoRa spans ~2s (SF7) to ~25s (SF11) round trips, so a
+            // fixed window can't fit both. 8×rtt+15s
             // covers multi-fragment data out + proof back + node queueing;
             // floored at 30s (a warm link can report an unrepresentative
-            // sub-second rtt) and capped at the hop/transport patience.
+            // sub-second rtt) and capped at the hop-scaled patience.
             // A miss is cheap now — the retry resends one packet on the
             // still-ACTIVE link.
             val effectiveDataTimeout = run {
@@ -5031,18 +5005,12 @@ class ReticulumEngine(
         // [knownDest] was read when the send began, so its next hop can
         // belong to a hub we have since left; a request carrying that
         // transport_id (SPEC §2.3) is never forwarded.
-        //
-        // Path requests are RNS transport-relay machinery; on the
-        // agnostic-LoRa mesh there is no relay to answer one — the
-        // directory does the pathing and the packet only burns ~1s of
-        // airtime (or clogs the tunnel router's buffer-until-resolved
-        // queue, since its PLAIN broadcast dest is never a directory id).
-        val dest = if (refreshPath && destAffinity[knownDest.hash]?.kind != TransportKind.AgnosticLora) {
+        val dest = if (refreshPath) {
             refreshRouteBeforeLink(knownDest, PathRefresh.LXMF)
         } else {
             destinationRepo.get(knownDest.hash)?.takeIf { it.publicKey.size == 64 } ?: knownDest
         }
-        val proofTimeout = linkPatienceFor(dest.hash, dest.hopCount)
+        val proofTimeout = proofTimeoutForHops(dest.hopCount)
         val targetSigPub = dest.publicKey.copyOfRange(32, 64)
         val (link, requestData) = io.github.thatsfguy.reticulum.link.Link.createInitiator(
             peerLongTermSigPub = targetSigPub,
@@ -7115,7 +7083,7 @@ class ReticulumEngine(
 
     /** [KissTcp] = a KISS TNC reached over TCP (typically a software
      *  modem like modem73 on `127.0.0.1:8001`) — radio, not internet. */
-    enum class TransportKind { Ble, BtClassic, Tcp, Usb, AgnosticLora, KissTcp }
+    enum class TransportKind { Ble, BtClassic, Tcp, Usb, KissTcp }
 
     /** Connection state plus the wall-clock millis when [transport]
      *  last changed. UI uses changedAtMs to show "Connecting (12s)…"
