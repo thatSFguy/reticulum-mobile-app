@@ -1,0 +1,4 @@
+• Your message bubble now says what a send is doing: connecting, retrying (try 2/4), waiting for a receipt, or sending without a link.
+• Messages through an ALN node show how many LoRa hops they took in the mesh (#70).
+• The Add node list no longer jumps around while scanning.
+• Bluetooth: fixed connecting to nodes that also do Classic Bluetooth, such as a Raspberry Pi RNode.
