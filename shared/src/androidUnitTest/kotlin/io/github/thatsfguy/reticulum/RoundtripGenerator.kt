@@ -5,6 +5,7 @@ import io.github.thatsfguy.reticulum.announce.parseAnnounce
 import io.github.thatsfguy.reticulum.crypto.Identity
 import io.github.thatsfguy.reticulum.crypto.TokenCrypto
 import io.github.thatsfguy.reticulum.crypto.computeDestinationHash
+import io.github.thatsfguy.reticulum.link.LINK_DEFAULT_MTU
 import io.github.thatsfguy.reticulum.link.Link
 import io.github.thatsfguy.reticulum.lxmf.packMessage
 import io.github.thatsfguy.reticulum.protocol.CTX_LRPROOF
@@ -214,7 +215,7 @@ class RoundtripGenerator {
         )
         val parsedLrReq = parsePacket(lrPacket)
         assertNotNull(parsedLrReq)
-        val (responderLink, _) = Link.validateRequest(parsedLrReq, alice, crypto)
+        val (responderLink, _) = Link.validateRequest(parsedLrReq, alice, crypto, requiredLinkCost = 0.0, maxMtu = LINK_DEFAULT_MTU)
 
         val lrProofPacket = buildPacket(
             headerType = HEADER_1,
@@ -251,7 +252,7 @@ class RoundtripGenerator {
         assertNotNull(parsedAliceLr)
         aliceInitiator.setLinkIdFromPacket(parsedAliceLr)
 
-        val (bobResponder, bobProofData) = Link.validateRequest(parsedAliceLr, bob, crypto)
+        val (bobResponder, bobProofData) = Link.validateRequest(parsedAliceLr, bob, crypto, requiredLinkCost = 0.0, maxMtu = LINK_DEFAULT_MTU)
         assertContentEquals(aliceInitiator.linkId, bobResponder.linkId)
 
         val bobLrProofPacket = buildPacket(

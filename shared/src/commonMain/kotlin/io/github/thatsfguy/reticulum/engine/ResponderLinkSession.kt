@@ -1,5 +1,6 @@
 package io.github.thatsfguy.reticulum.engine
 
+import io.github.thatsfguy.reticulum.codec.MessagePack
 import io.github.thatsfguy.reticulum.crypto.CryptoProvider
 import io.github.thatsfguy.reticulum.crypto.Identity
 import io.github.thatsfguy.reticulum.crypto.TokenCrypto
@@ -183,7 +184,11 @@ class ResponderLinkSession internal constructor(
         },
     )
 
-    /** True once the peer has completed the handshake. */
+    /** When the session began, right after our LRPROOF went out: upstream's
+     *  `request_time`, the start of the responder's RTT measurement. */
+    private val requestTimeMs: Long = nowMs()
+
+    /** True once a valid LRRTT has arrived (SPEC §6.4.2). */
     val isEstablished: Boolean get() = link.state == LinkState.ACTIVE
 
     /** Wall-clock millis of last activity — used by the engine to expire
@@ -241,31 +246,13 @@ class ResponderLinkSession internal constructor(
                 }
                 onClose(link.linkId!!.toHex(), "peer closed link")
             }
-            CTX_LRRTT -> {
-                // Per the fwdsvc v1.3.2 interop test header
-                // (../reticulum-forwarding-service/tests/interop/cases/
-                // link_data_oversize.py): when an initiator (e.g.
-                // fwdsvc opening a new outbound link to us so it can
-                // Resource-transfer a /users reply) sends LRRTT after
-                // validating its LRPROOF, the responder MUST advance
-                // its link state from HANDSHAKE to ACTIVE — otherwise
-                // upstream Python's resource_strategy stays at the
-                // default ACCEPT_NONE and silently drops every
-                // RESOURCE_ADV that follows. We don't model
-                // resource_strategy explicitly (we accept anything
-                // that decrypts), but matching the state-machine
-                // transition keeps the link alive and gives the rest
-                // of the engine a correct "this link is established"
-                // signal. RTT payload itself is informational; the
-                // initiator already has its own measurement.
-                promoteToActiveIfHandshake("LRRTT")
-            }
+            CTX_LRRTT -> handleRtt(pkt)
             CTX_RESOURCE_ADV -> {
-                // Belt-and-braces — promote even if the LRRTT branch
-                // didn't fire (e.g. peer running older Python without
-                // the v1.3.2 fix). RESOURCE_ADV proves the peer
-                // accepted our LRPROOF and is now sending data.
-                promoteToActiveIfHandshake("first RESOURCE_ADV")
+                // Accepted in HANDSHAKE too, without promoting the link
+                // (SPEC §6.4.2: only a valid LRRTT does). Upstream's link
+                // layer decrypts DATA in either state; it is LXMF's
+                // ACCEPT_NONE default that drops an ADV before LRRTT. We
+                // stay lenient so a lost LRRTT on LoRa costs no message.
                 resourceReceiver.handleAdvertisement(pkt)
             }
             CTX_RESOURCE -> {
@@ -294,7 +281,7 @@ class ResponderLinkSession internal constructor(
             }
             // CTX_REQUEST / CTX_RESPONSE on a peer-initiated link
             // remain out of scope (we don't yet do propagation /get
-            // over a responder link). KEEPALIVE / LRRTT etc. likewise.
+            // over a responder link). Other link contexts likewise.
             // Log + ignore so the link stays open for the contexts we
             // DO handle.
             else -> {
@@ -303,25 +290,43 @@ class ResponderLinkSession internal constructor(
         }
     }
 
-    private fun promoteToActiveIfHandshake(reason: String) {
+    /**
+     * SPEC §6.4.2 LRRTT, `RNS/Link.py:628-650` (`rtt_packet`). The only
+     * thing that moves the responder from HANDSHAKE to ACTIVE. The body
+     * must decrypt with the link keys and hold a msgpack number, the
+     * initiator's RTT in seconds; RTT becomes max(ours, theirs).
+     *
+     * An undecryptable body is ignored, as upstream's `decrypt` returning
+     * None is. A body that decrypts but is not a number tears the link
+     * down, as upstream's exception path does.
+     */
+    private suspend fun handleRtt(pkt: Packet) {
+        val plain = runCatching {
+            tokenCrypto.decryptWithDerivedKey(pkt.payload, link.derivedKey!!)
+        }.onFailure { logger("LRRTT decrypt failed: ${it.message}") }.getOrNull() ?: return
+        val reported = (runCatching { MessagePack.decode(plain) }.getOrNull() as? Number)?.toDouble()
+        if (reported == null || reported.isNaN()) {
+            logger("LRRTT body is not an RTT — closing link")
+            onClose(link.linkId!!.toHex(), "malformed LRRTT")
+            return
+        }
+        val measured = (nowMs() - requestTimeMs) / 1000.0
+        link.rttSeconds = maxOf(measured, reported)
         if (link.state == LinkState.HANDSHAKE) {
             link.state = LinkState.ACTIVE
             link.establishedAtMs = nowMs()
-            logger("link active ($reason)")
+            logger("link active (LRRTT, rtt=${link.rttSeconds}s)")
         }
     }
 
     private suspend fun handleData(pkt: Packet, rssi: Int?) {
+        // HANDSHAKE as well as ACTIVE: upstream's Link.receive decrypts and
+        // proves CONTEXT_NONE DATA in either state. The link stays in
+        // HANDSHAKE until a valid LRRTT (SPEC §6.4.2); accepting the data
+        // anyway means a lost LRRTT does not lose the message.
         if (link.state != LinkState.HANDSHAKE && link.state != LinkState.ACTIVE) {
             logger("data on non-active link (state=${link.state}) — dropping")
             return
-        }
-        // The first inbound DATA after we send LRPROOF implicitly confirms
-        // the link is alive on the peer's side. Promote HANDSHAKE → ACTIVE.
-        if (link.state == LinkState.HANDSHAKE) {
-            link.state = LinkState.ACTIVE
-            link.establishedAtMs = nowMs()
-            logger("link active (first data)")
         }
 
         val plaintext = runCatching {

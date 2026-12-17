@@ -104,7 +104,7 @@ class LinkTest {
             sigPriv = TestVectors.Bob.sigPriv,
             ratchetPriv = TestVectors.Bob.ratchetPriv,
         )
-        val (responder, proofData) = Link.validateRequest(reqPkt, bob, crypto)
+        val (responder, proofData) = Link.validateRequest(reqPkt, bob, crypto, requiredLinkCost = 0.0, maxMtu = LINK_DEFAULT_MTU)
         assertContentEquals(initiator.linkId, responder.linkId)
         assertEquals(64 + 32 + 3, proofData.size)
 

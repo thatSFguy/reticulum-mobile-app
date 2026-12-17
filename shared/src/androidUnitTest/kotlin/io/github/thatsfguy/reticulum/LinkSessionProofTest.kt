@@ -2,6 +2,7 @@ package io.github.thatsfguy.reticulum
 
 import io.github.thatsfguy.reticulum.crypto.Identity
 import io.github.thatsfguy.reticulum.engine.LinkSession
+import io.github.thatsfguy.reticulum.link.LINK_DEFAULT_MTU
 import io.github.thatsfguy.reticulum.link.Link
 import io.github.thatsfguy.reticulum.link.computePacketFullHash
 import io.github.thatsfguy.reticulum.protocol.CTX_NONE
@@ -129,7 +130,7 @@ class LinkSessionProofTest {
             sigPriv = TestVectors.Bob.sigPriv,
             ratchetPriv = TestVectors.Bob.ratchetPriv,
         )
-        val (responder, proofData) = Link.validateRequest(reqPkt, bob, crypto)
+        val (responder, proofData) = Link.validateRequest(reqPkt, bob, crypto, requiredLinkCost = 0.0, maxMtu = LINK_DEFAULT_MTU)
         assertTrue(initiator.validateProof(proofData, nowMs = 1_700_000_001_000L) is Link.LrProofResult.Success)
 
         val outbound = mutableListOf<ByteArray>()
@@ -206,7 +207,7 @@ class LinkSessionProofTest {
             sigPriv = TestVectors.Bob.sigPriv,
             ratchetPriv = TestVectors.Bob.ratchetPriv,
         )
-        val (_, proofData) = Link.validateRequest(reqPkt, bob, crypto)
+        val (_, proofData) = Link.validateRequest(reqPkt, bob, crypto, requiredLinkCost = 0.0, maxMtu = LINK_DEFAULT_MTU)
 
         // Initiator validates the proof — link transitions to ACTIVE,
         // derivedKey is populated, peerLongTermSigPub is already set
