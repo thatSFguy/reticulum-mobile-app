@@ -1,0 +1,1 @@
+• Switching to a different RNode (or TCP hub) now drops routes learned through the old one, so messages no longer go to a router that is not on the new network.
