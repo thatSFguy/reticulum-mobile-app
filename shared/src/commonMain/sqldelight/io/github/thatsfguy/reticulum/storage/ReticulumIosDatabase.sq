@@ -22,15 +22,22 @@ CREATE TABLE identity (
     encPrivKeyEnc       BLOB,
     sigPrivKeyEnc       BLOB,
     ratchetPrivKeyEnc   BLOB,
-    -- v9 ratchet-continuity columns (SPEC §7.4): the rotated-out
-    -- ratchet privkey (plaintext/sealed pair, same vault treatment as
-    -- the current ratchet) and the wall-clock ms of the last rotation.
-    -- Peers keep encrypting to the previously-announced ratchet until
-    -- a fresh announce reaches them — across app restarts on slow RF —
-    -- so both must survive process death.
+    -- v9 ratchet-continuity columns (SPEC §7.4). The previous-key pair
+    -- is RETIRED since v14 (13.sqm moved it into ratchetRing*); kept
+    -- only for schema parity and always written NULL.
+    -- lastRatchetRotationMs is live: the wall-clock ms of the last
+    -- rotation, which must survive process death.
     previousRatchetPrivKey    BLOB,
     previousRatchetPrivKeyEnc BLOB,
-    lastRatchetRotationMs     INTEGER NOT NULL DEFAULT 0
+    lastRatchetRotationMs     INTEGER NOT NULL DEFAULT 0,
+    -- v14 ratchet ring (SPEC §7.4): every retained rotated-out ratchet
+    -- privkey, newest first, packed by Identity.packRatchetRing (32-byte
+    -- keys concatenated). Plaintext/sealed pair with the same vault
+    -- treatment as the current ratchet; the sealed form is ONE vault
+    -- blob over the whole ring. Peers keep encrypting to whichever
+    -- ratchet they last saw from us until a fresh announce reaches them.
+    ratchetRing               BLOB,
+    ratchetRingEnc            BLOB
 );
 
 selectIdentity:
@@ -43,9 +50,10 @@ upsertIdentity:
 INSERT OR REPLACE INTO identity (
     id, encPrivKey, sigPrivKey, ratchetPrivKey,
     encPrivKeyEnc, sigPrivKeyEnc, ratchetPrivKeyEnc,
-    previousRatchetPrivKey, previousRatchetPrivKeyEnc, lastRatchetRotationMs
+    previousRatchetPrivKey, previousRatchetPrivKeyEnc, lastRatchetRotationMs,
+    ratchetRing, ratchetRingEnc
 )
-VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- ---- destinations --------------------------------------------------
 

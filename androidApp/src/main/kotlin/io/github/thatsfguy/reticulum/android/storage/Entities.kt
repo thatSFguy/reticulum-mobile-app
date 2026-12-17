@@ -28,14 +28,24 @@ internal data class IdentityEntity(
     val sigPrivKeyEnc: ByteArray? = null,
     val ratchetPrivKeyEnc: ByteArray? = null,
     // ---- v18 ratchet-continuity columns ----
-    // The rotated-out ratchet privkey (plaintext/sealed pair, same
-    // vault treatment as the current ratchet) and the wall-clock ms of
-    // the last rotation. Peers encrypt to our previously-announced
-    // ratchet until they see a fresh announce — across app restarts on
-    // slow RF — so both must survive process death. SPEC §7.4.
+    // RETIRED in v24: the single rotated-out ratchet privkey moved into
+    // the ratchetRing columns below (MIGRATION_23_24 copies it there and
+    // NULLs these). Kept only for Room schema parity; always written
+    // null. lastRatchetRotationMs is still live: the wall-clock ms of
+    // the last rotation, which must survive process death. SPEC §7.4.
     val previousRatchetPrivKey: ByteArray? = null,
     val previousRatchetPrivKeyEnc: ByteArray? = null,
     val lastRatchetRotationMs: Long = 0L,
+    // ---- v24 ratchet-ring columns ----
+    // Every retained rotated-out ratchet privkey, newest first, as
+    // Identity.packRatchetRing (32-byte keys concatenated, up to
+    // Identity.RATCHET_RING_SIZE). Plaintext/sealed pair with the same
+    // vault treatment as the current ratchet; the sealed form is ONE
+    // vault blob over the whole ring. Peers encrypt to whichever ratchet
+    // they last saw from us until a fresh announce reaches them, across
+    // any number of our rotations and restarts. SPEC §7.4.
+    val ratchetRing: ByteArray? = null,
+    val ratchetRingEnc: ByteArray? = null,
 )
 
 /**

@@ -42,16 +42,20 @@ class Identity(private val crypto: CryptoProvider) {
     var ratchetPubKey: ByteArray? = null
         private set
 
-    // The PREVIOUS ratchet's private key, retained so we can decrypt
-    // messages still in flight from peers who encrypted to the prior
-    // ratchet pub between our rotation and them seeing our new
-    // announce. One slot (persisted across restarts alongside the
-    // rotation clock — see StoredIdentity) is enough for the 30-min
-    // rotation cadence; upstream Python keeps a ring of
-    // `RATCHET_COUNT = 512`, which SPEC §7.4 notes is generous, not
-    // an interop requirement.
-    var previousRatchetPrivKey: ByteArray? = null
+    // Ring of rotated-out ratchet private keys, NEWEST FIRST, excluding
+    // the current [ratchetPrivKey]. Peers keep encrypting to whichever
+    // ratchet pub they last saw from us until a fresh announce reaches
+    // them, so we keep the recent ones to decrypt messages that were
+    // in flight (or parked on a propagation node) across one or more
+    // of our rotations. SPEC §7.4. Capped at [RATCHET_RING_SIZE];
+    // persisted across restarts via StoredIdentity.ratchetRing.
+    var ratchetRing: List<ByteArray> = emptyList()
         private set
+
+    /** The most recently rotated-out ratchet privkey (head of
+     *  [ratchetRing]), or null before the first rotation. */
+    val previousRatchetPrivKey: ByteArray?
+        get() = ratchetRing.firstOrNull()
 
     /** 64-byte public key: X25519_pub || Ed25519_pub */
     val publicKey: ByteArray
@@ -82,7 +86,7 @@ class Identity(private val crypto: CryptoProvider) {
         encPriv: ByteArray,
         sigPriv: ByteArray,
         ratchetPriv: ByteArray? = null,
-        previousRatchetPriv: ByteArray? = null,
+        ratchetRing: List<ByteArray> = emptyList(),
     ) {
         encPrivKey = encPriv
         encPubKey  = crypto.x25519PublicKey(encPriv)
@@ -92,7 +96,11 @@ class Identity(private val crypto: CryptoProvider) {
             ratchetPrivKey = ratchetPriv
             ratchetPubKey  = crypto.x25519PublicKey(ratchetPriv)
         }
-        previousRatchetPrivKey = previousRatchetPriv
+        // Defensive: drop anything that isn't a 32-byte X25519 privkey
+        // and enforce the cap even if a larger ring was persisted.
+        this.ratchetRing = ratchetRing
+            .filter { it.size == RATCHET_PRIV_KEY_LEN }
+            .take(RATCHET_RING_SIZE)
         hash = crypto.truncatedHash(publicKey, TRUNCATED_HASHLENGTH)
     }
 
@@ -110,17 +118,36 @@ class Identity(private val crypto: CryptoProvider) {
     /**
      * Generate a fresh ratchet keypair, replacing the current one. The
      * long-term encryption / signing keys and identity hash are NOT
-     * touched, so destHash stays stable across rotations. The PREVIOUS
-     * ratchet privkey is preserved in [previousRatchetPrivKey] so the
-     * engine can decrypt in-flight DATA encrypted to the prior ratchet
-     * pub. Caller is responsible for persisting both keys via the
-     * identity repository (the engine does this in sendAnnounce).
+     * touched, so destHash stays stable across rotations. The outgoing
+     * ratchet privkey is pushed onto the head of [ratchetRing]; once the
+     * ring holds [RATCHET_RING_SIZE] keys the oldest is evicted (upstream
+     * `_clean_ratchets` truncation). Caller is responsible for
+     * persisting the result via the identity repository (the engine does
+     * this in sendAnnounce).
      */
     suspend fun rotateRatchet() {
-        previousRatchetPrivKey = ratchetPrivKey
+        ratchetPrivKey?.let { outgoing ->
+            ratchetRing = (listOf(outgoing) + ratchetRing).take(RATCHET_RING_SIZE)
+        }
         ratchetPrivKey = crypto.generateX25519PrivateKey()
         ratchetPubKey  = crypto.x25519PublicKey(ratchetPrivKey!!)
     }
+
+    /**
+     * Private keys to try, in order, when Token-decrypting a packet
+     * addressed to our destination (SPEC §3.2 / §7.4):
+     *   1. current ratchet — what every peer that has seen our latest
+     *      announce encrypts to, so the common case costs one ECDH;
+     *   2. the ring, newest → oldest — the more recently we rotated a
+     *      key out, the more likely a straggler still holds it;
+     *   3. the long-term X25519 key — peers that never learned (or don't
+     *      use) our ratchet.
+     * Each candidate costs one X25519 + HKDF + HMAC until one matches,
+     * so the worst case (long-term-key or undecryptable packet) is
+     * RATCHET_RING_SIZE + 2 attempts — see [RATCHET_RING_SIZE].
+     */
+    fun decryptCandidates(): List<ByteArray> =
+        listOfNotNull(ratchetPrivKey) + ratchetRing + listOfNotNull(encPrivKey)
 
     /** Ed25519 sign [data] with this identity's signing key. */
     fun sign(data: ByteArray): ByteArray {
@@ -139,6 +166,61 @@ class Identity(private val crypto: CryptoProvider) {
         encPrivKey?.let { put("encPrivKey", it) }
         sigPrivKey?.let { put("sigPrivKey", it) }
         ratchetPrivKey?.let { put("ratchetPrivKey", it) }
+    }
+
+    companion object {
+        /**
+         * How many rotated-out ratchet privkeys we keep for inbound
+         * decrypt (SPEC §7.4). Upstream keeps `RATCHET_COUNT = 512`, which
+         * the spec calls generous and not an interop requirement.
+         *
+         * 144 = 72 h of back-to-back rotation at the 30-min
+         * `RATCHET_INTERVAL` gate (SPEC §7.3.1) — the rate we actually
+         * rotate at whenever we announce at least every 30 min, and
+         * longer when announces are sparser. Rotation is announce-driven,
+         * so time spent offline consumes no slots: a message parked on a
+         * propagation node while we were away was encrypted to a ratchet
+         * that is still near the head of the ring when we sync. Three
+         * days of continuous rotation comfortably covers a peer that
+         * missed our announces for a long while before sending.
+         *
+         * The cap also bounds decrypt cost: an undecryptable (or
+         * long-term-key) packet costs RATCHET_RING_SIZE + 2 X25519
+         * operations — 146, a few tens of ms on a phone — whereas 512
+         * would let any junk packet addressed to us cost ~4x that.
+         * Persisted size is 144 * 32 = 4.5 KiB, sealed as one blob.
+         */
+        const val RATCHET_RING_SIZE = 144
+
+        /** Length of one X25519 ratchet private key. */
+        const val RATCHET_PRIV_KEY_LEN = 32
+
+        /** Serialize a ring (newest first) as the concatenation of its
+         *  32-byte keys. A one-key ring is byte-identical to the single
+         *  key the pre-ring `previousRatchetPrivKey` column held, which is
+         *  what lets the schema migrations copy that column straight in. */
+        fun packRatchetRing(ring: List<ByteArray>): ByteArray? {
+            if (ring.isEmpty()) return null
+            val out = ByteArray(ring.size * RATCHET_PRIV_KEY_LEN)
+            ring.forEachIndexed { i, key ->
+                require(key.size == RATCHET_PRIV_KEY_LEN) { "ratchet key must be 32 bytes" }
+                key.copyInto(out, i * RATCHET_PRIV_KEY_LEN)
+            }
+            return out
+        }
+
+        /** Inverse of [packRatchetRing]. Lenient by design: a blob that
+         *  isn't a whole number of keys yields an empty ring rather than
+         *  an exception, because losing the ring only costs decrypt
+         *  tolerance while failing identity load would cost the identity. */
+        fun unpackRatchetRing(blob: ByteArray?): List<ByteArray> {
+            if (blob == null || blob.isEmpty() || blob.size % RATCHET_PRIV_KEY_LEN != 0) {
+                return emptyList()
+            }
+            return (0 until blob.size / RATCHET_PRIV_KEY_LEN)
+                .map { i -> blob.copyOfRange(i * RATCHET_PRIV_KEY_LEN, (i + 1) * RATCHET_PRIV_KEY_LEN) }
+                .take(RATCHET_RING_SIZE)
+        }
     }
 }
 

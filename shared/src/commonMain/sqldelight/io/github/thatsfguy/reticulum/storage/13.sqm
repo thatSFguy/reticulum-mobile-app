@@ -1,0 +1,26 @@
+-- Migration v13 → v14: ratchet RING (SPEC §7.4). Mirrors the Android
+-- Room v23 → v24 migration.
+--
+-- The single rotated-out ratchet privkey added in v9 becomes a ring of up
+-- to Identity.RATCHET_RING_SIZE keys, newest first, so a peer that
+-- encrypted to a ratchet two or more rotations old can still be
+-- decrypted.
+--
+-- Adds a plaintext/sealed column pair for the packed ring and MOVES the
+-- v9 previous-key pair into it. A straight byte copy is correct: a packed
+-- one-key ring is the bare 32-byte key (Identity.packRatchetRing), and a
+-- Keychain-vault blob sealed over that key is exactly a sealed one-key
+-- ring — no unseal / re-seal needed (and a SQL migration couldn't do one).
+-- A pre-Keychain raw 32-byte key in the *Enc column (IosIdentityRepo
+-- Path B) copies across as a raw one-key ring, which Path B adopts by
+-- length. The old pair is then NULLed so the superseded key doesn't
+-- linger in a dead column. Only ratchet columns are touched; the
+-- long-term keys, current ratchet and rotation clock are not.
+ALTER TABLE identity ADD COLUMN ratchetRing BLOB;
+ALTER TABLE identity ADD COLUMN ratchetRingEnc BLOB;
+UPDATE identity SET
+    ratchetRing = previousRatchetPrivKey,
+    ratchetRingEnc = previousRatchetPrivKeyEnc;
+UPDATE identity SET
+    previousRatchetPrivKey = NULL,
+    previousRatchetPrivKeyEnc = NULL;
