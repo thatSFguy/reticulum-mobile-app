@@ -145,6 +145,25 @@ internal class LinkResourceReceiver(
         var requestId: ByteArray? = null
     }
 
+    /** Monotonic count of inbound-resource progress events (ADV accepted,
+     *  part accepted, hashmap window applied). [LinkSession.request] reads
+     *  it to tell "a response Resource is arriving" (§11.5 RECEIVING) from
+     *  silence, without needing a clock. */
+    var activityMark: Long = 0L
+        private set
+
+    /** True while an inbound segment is being received — the state in
+     *  which the stall watchdog (if [hasWatchdog]) is running for it.
+     *  Deliberately false between the segments of a §10.11 transfer: no
+     *  watchdog guards that gap, so a caller must apply its own bound. */
+    val isReceiving: Boolean get() = pending != null
+
+    /** True when the §10 stall watchdog is actually running for the
+     *  current segment. It abandons a stalled transfer ([onAdvParseFailure]
+     *  fires), so while it runs a caller may wait on it instead of a
+     *  timeout of its own. False without an attached scope (unit tests). */
+    val hasWatchdog: Boolean get() = watchdogJob?.isActive == true
+
     /** Wire the coroutine scope the §10 retransmit watchdog runs on.
      *  Called by the owning session once the link is active. */
     fun attachScope(scope: CoroutineScope) {
@@ -162,9 +181,28 @@ internal class LinkResourceReceiver(
         val adv = runCatching { ResourceAdvertisement.parse(plain, link.linkId!!) }
             .onFailure { logger("RESOURCE_ADV parse failed: ${it.message}") }
             .getOrNull() ?: run {
+                // §10.9: an advertisement we refuse (over a size / part /
+                // segment cap, or malformed) is rejected with RESOURCE_RCL
+                // so the sender stops instead of re-advertising into the
+                // void (upstream `Resource.reject`). The RCL body is the
+                // advertised `h`, so it is only possible when the dict at
+                // least decodes and carries a 32-byte `h`; a body too
+                // broken for that is simply dropped, as upstream does.
+                advertisedHashOf(plain)?.let { sendResourceCancel(it) }
                 onAdvParseFailure()
                 return
             }
+
+        // §10.4 ADV retransmit of a resource already being received (our
+        // REQ was lost, so the sender re-advertised): keep the transfer in
+        // progress rather than restarting it — upstream `Resource.accept`
+        // ignores an advertisement for a resource the link already has.
+        // Our own retransmit watchdog re-sends the outstanding REQ.
+        val current = pending
+        if (current != null && current.advertisement.hash.contentEquals(adv.hash)) {
+            logger("RESOURCE_ADV retransmit for the resource already in progress — ignoring")
+            return
+        }
 
         // Rate-limit ADV acceptance. Each ADV allocates the receive arrays
         // and fires a REQ burst; an honest sender (incl. the §10.4 ADV
@@ -233,6 +271,7 @@ internal class LinkResourceReceiver(
         // LoRa the first part can be many seconds out and "nothing yet"
         // reads as "nothing coming" without this 0%.
         lastProgressPctEmitted = 0
+        activityMark++
         onProgress?.invoke(0, 0L, adv.transferSize)
         // A zero-part segment can never produce a chunk to drive finalize();
         // resolve it immediately so the caller isn't left waiting.
@@ -354,6 +393,7 @@ internal class LinkResourceReceiver(
             return
         }
         chunksReceived++
+        activityMark++
         // Progress UX: emit on integer-percent change only (throttle).
         // Cap at 99 here — 100 is reserved for [finalize] so the UI can
         // treat it as "segment landed, banner can clear".
@@ -431,6 +471,7 @@ internal class LinkResourceReceiver(
             .onFailure { logger("RESOURCE_HMU apply failed: ${it.message}") }
             .isSuccess
         if (!applied) return
+        activityMark++
         logger("RESOURCE_HMU segment $segment (+${hashmapBytes.size / Resource.MAPHASH_LEN} hashes)")
         pumpRequests(res)
     }
@@ -488,6 +529,13 @@ internal class LinkResourceReceiver(
         }.onFailure { logger("RESOURCE_RCL send failed: ${it.message}") }
     }
 
+    /** The `h` of an advertisement body that failed [ResourceAdvertisement.parse],
+     *  if the msgpack dict still carries a 32-byte one — the RCL body. */
+    private fun advertisedHashOf(plain: ByteArray): ByteArray? = runCatching {
+        val dict = MessagePack.decode(plain) as? Map<*, *>
+        (dict?.get("h") as? ByteArray)?.takeIf { it.size == 32 }
+    }.getOrNull()
+
     /** Issue every RESOURCE_REQ batch the resource can currently produce.
      *  Each batch is one windowed request; the loop drains the known
      *  hashmap and stops once [Resource.nextRequestBatch] has nothing
@@ -524,7 +572,11 @@ internal class LinkResourceReceiver(
         val extra = if (batch.exhausted) mh else 0
         val body = ByteArray(1 + extra + resourceHash.size + batch.mapHashes.size * mh)
         var off = 0
-        body[off++] = if (batch.exhausted) 0xFF.toByte() else 0x00  // HASHMAP_IS_(NOT_)EXHAUSTED
+        body[off++] = when {
+            batch.hashmapEmpty -> Resource.HASHMAP_IS_EMPTY        // §10.5, no last_map_hash
+            batch.exhausted    -> Resource.HASHMAP_IS_EXHAUSTED
+            else               -> Resource.HASHMAP_IS_NOT_EXHAUSTED
+        }.toByte()
         if (batch.exhausted) {
             // last_map_hash — non-null whenever exhausted is set, but guard
             // anyway so a logic slip can't slice past the array bounds.
@@ -551,10 +603,11 @@ internal class LinkResourceReceiver(
         // measure first-RTT (`RNS/Resource.py:837-841` /
         // `:982-985`). Skip on exhausted (HMU pull) REQs — they
         // don't correspond to part deliveries we want to time.
-        if (!batch.exhausted) res.onPartReqSent()
+        if (!batch.exhausted && !batch.hashmapEmpty) res.onPartReqSent()
         logger(
             "→ RESOURCE_REQ (${batch.mapHashes.size} parts" +
-                (if (batch.exhausted) ", exhausted — HMU requested" else "") + ")"
+                (if (batch.exhausted) ", exhausted — HMU requested" else "") +
+                (if (batch.hashmapEmpty) ", hashmap empty — HMU segment 0 requested" else "") + ")"
         )
     }
 
