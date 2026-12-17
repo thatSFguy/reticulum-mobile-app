@@ -3951,6 +3951,7 @@ class ReticulumEngine(
             else
                 "no identity hash yet — waiting for an announce"
             _events.tryEmit(EngineEvent.Log("msg #$msgId: 🕒 $why — requesting path"))
+            sendStatus(msgId, "waiting for their announce")
             messageRepo.updateState(
                 msgId,
                 state = "queued",
@@ -3974,6 +3975,7 @@ class ReticulumEngine(
             // content to retry, which felt broken when a brief RNode drop
             // ate their /users tap.
             _events.tryEmit(EngineEvent.Log("msg #$msgId: queued — no transport, will retry on reattach"))
+            sendStatus(msgId, "waiting for a connection")
             messageRepo.updateState(msgId, state = "queued", lastAttempt = nowMs(), lastError = "no transport at send time")
             return msgId
         }
@@ -4219,6 +4221,7 @@ class ReticulumEngine(
         _events.tryEmit(EngineEvent.Log(
             "msg #$msgId: held — one message at a time on slow paths (round trip ${roundTrip.toInt()} s)"
         ))
+        sendStatus(msgId, "waiting for the previous message")
         scope.launch {
             slowPathGate.lock()
             runCatching { gated() }.onFailure {
@@ -4442,6 +4445,7 @@ class ReticulumEngine(
         // a destination whose path has aged out on the local rnsd
         // silently fails — the rnsd has nowhere to forward it.
         _events.tryEmit(EngineEvent.Log("msg #$msgId: requesting path to $destinationHash"))
+        sendStatus(msgId, "finding a route")
         dest = refreshRouteBeforeLink(dest, PathRefresh.LXMF)
 
         // SPEC §5.7 stamp — compute PoW if the recipient's announce
@@ -4572,6 +4576,7 @@ class ReticulumEngine(
         val outgoingTruncHashHex = outgoingFullHashHex?.take(32)
 
         _events.tryEmit(EngineEvent.Log("msg #$msgId: sending opportunistic (${packet.size}B)"))
+        sendStatus(msgId, "sending without a link")
         runCatching { sendToDestination(dest.hash, packet) }.onFailure {
             _events.tryEmit(EngineEvent.Log("msg #$msgId: ✗ send threw: ${it::class.simpleName}: ${it.message}"))
             messageRepo.updateState(msgId, state = "failed", lastAttempt = nowMs(), lastError = it.message ?: "send error")
@@ -4600,6 +4605,7 @@ class ReticulumEngine(
                 _events.tryEmit(EngineEvent.Log(
                     "msg #$msgId: awaiting proof (rtt ${roundTrip.toInt()} s, up to $limit attempts)"
                 ))
+                sendStatus(msgId, "waiting for a receipt")
                 while (true) {
                     // Wait out the schedule, ending early on delivery.
                     // Counted in delay() steps, not against nowMs(), so a
@@ -4642,7 +4648,8 @@ class ReticulumEngine(
                     }
                     actions++
                     if (actions == 3) {
-                        _events.tryEmit(EngineEvent.Log("msg #$msgId: attempt $actions/$limit — no proof on this path, rediscovering it"))
+                        _events.tryEmit(EngineEvent.Log("msg #$msgId: attempt $actions/${limit + 1} — no proof on this path, rediscovering it"))
+                        sendStatus(msgId, "no receipt · finding a new route")
                         // Waits for the reply (cut short when it lands),
                         // like upstream's awaiting_path wait.
                         route = refreshRouteBeforeLink(route, PathRefresh.REDISCOVER)
@@ -4653,7 +4660,10 @@ class ReticulumEngine(
                         continue
                     }
                     route = destinationRepo.get(dest.hash)?.takeIf { it.publicKey.size == 64 } ?: route
-                    _events.tryEmit(EngineEvent.Log("msg #$msgId: retry $actions/$limit (no proof yet)"))
+                    // limit + 1 sends in all (see the schedule above), so
+                    // count out of that: the last is "6/6", not "6/5".
+                    _events.tryEmit(EngineEvent.Log("msg #$msgId: retry $actions/${limit + 1} (no proof yet)"))
+                    sendStatus(msgId, "no receipt · resending${trySuffix(actions, limit + 1)}")
                     // A new route can add a HEADER_2 transport_id (16 B);
                     // never emit past the MTU (§4.5).
                     runCatching {
@@ -4912,6 +4922,7 @@ class ReticulumEngine(
                 val refresh = attempt == 1 || linkDied || !pathRetried
                 if (attempt > 1 && !linkDied) pathRetried = true
                 linkDied = false
+                sendStatus(msgId, "connecting${trySuffix(attempt, maxAttempts)}")
                 establishLxmfLink(msgId, dest, refreshPath = refresh)
             }
 
@@ -4920,12 +4931,14 @@ class ReticulumEngine(
                 // path). Wait DELIVERY_RETRY_WAIT and try again unless
                 // we've exhausted the budget.
                 if (attempt < maxAttempts) {
+                    sendStatus(msgId, "couldn't connect · trying again soon")
                     delay(lxmfDeliveryWaitMs(roundTripFor(dest.hash)))
                     continue
                 }
                 _events.tryEmit(EngineEvent.Log(
                     "msg #$msgId: ✗ link establish failed after $maxAttempts attempts — falling back to opportunistic"
                 ))
+                sendStatus(msgId, "couldn't connect · sending without a link")
                 return false
             }
 
@@ -4957,6 +4970,7 @@ class ReticulumEngine(
             _events.tryEmit(EngineEvent.Log(
                 "msg #$msgId: sending over link ${session.link.linkId!!.toHex()} as $sendDesc (${linkBody.size}B body, attempt $attempt/$maxAttempts)"
             ))
+            sendStatus(msgId, "sending${trySuffix(attempt, maxAttempts)}")
 
             // RTT-adaptive data-proof window. The link just measured its
             // own round trip, which tracks the channel's actual rate —
@@ -5034,15 +5048,26 @@ class ReticulumEngine(
                         (if (stillActive) "retrying on the active link" else "re-establishing") +
                         " in ${waitMs / 1000}s"
                 ))
+                sendStatus(msgId, "no receipt · trying again soon")
                 delay(waitMs)
             } else {
                 _events.tryEmit(EngineEvent.Log(
                     "msg #$msgId: ✗ link DATA proof timeout after $maxAttempts attempts — falling back to opportunistic"
                 ))
+                sendStatus(msgId, "no receipt · sending without a link")
             }
         }
         return false
     }
+
+    /** See [EngineEvent.SendStatus]. */
+    private fun sendStatus(msgId: Long, label: String?) {
+        _events.tryEmit(EngineEvent.SendStatus(msgId, label))
+    }
+
+    /** " · try 2/4" for a retry; nothing for a first attempt. */
+    private fun trySuffix(attempt: Int, of: Int): String =
+        if (attempt > 1) " · try $attempt/$of" else ""
 
     /**
      * Establish a fresh initiator-side Link to [dest]'s lxmf.delivery
@@ -5937,6 +5962,7 @@ class ReticulumEngine(
                 _events.tryEmit(EngineEvent.Log(
                     "msg #$msgId: computing stamp (cost=$stampCost, expected ~${1 shl stampCost} tries)"
                 ))
+                sendStatus(msgId, "computing stamp")
                 val started = nowMs()
                 // Non-expanded workblock, as LXMF 1.3.2 emits (SPEC §5.7.2).
                 val stamp = io.github.thatsfguy.reticulum.lxmf.LxmfStamp.generateOutboundStamp(messageId, stampCost, crypto)
@@ -7201,6 +7227,17 @@ class ReticulumEngine(
          *  `sendDataAndAwaitProof` and has no resource-level state to
          *  report. Hits 100 on confirmed delivery; on timeout the
          *  last partial value remains. UX consumer keys by msgId. */
+        /** What an outgoing message is doing right now, as a short
+         *  phrase for its chat bubble ("connecting · try 2/3"). Emitted
+         *  at each stage of the send and retry schedule, so a user can
+         *  see that a slow message is still being worked on. [label]
+         *  null clears it. The row's state stays authoritative: a UI
+         *  shows the label only while the message is not yet
+         *  delivered or failed. */
+        data class SendStatus(
+            val messageId: Long,
+            val label: String?,
+        ) : EngineEvent()
         data class ResourceProgress(
             val messageId: Long,
             val percent: Int,

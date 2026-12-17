@@ -810,6 +810,9 @@ private fun ConversationView(viewModel: ReticulumViewModel, dest: StoredDestinat
         // until the row hits a terminal state and the ViewModel drops
         // the entry. Plain text sends (no Resource) never appear here.
         val resourceProgress by viewModel.outboundResourceProgress.collectAsState(initial = emptyMap())
+        // What each in-flight send is doing ("connecting · try 2/3"),
+        // from EngineEvent.SendStatus. Shown beside the state glyph.
+        val sendStatuses by viewModel.sendStatus.collectAsState(initial = emptyMap())
         // Inbound Resource progress for THIS conversation — see the
         // receiving banner below the message list.
         val inboundProgress by viewModel.inboundResourceProgress.collectAsState(initial = emptyMap())
@@ -892,6 +895,7 @@ private fun ConversationView(viewModel: ReticulumViewModel, dest: StoredDestinat
                     },
                     attachmentStore = viewModel.attachmentStore,
                     sendProgress = resourceProgress[msg.id],
+                    sendStatus = sendStatuses[msg.id],
                     onShowInfo = { infoMessage = msg },
                     onDelete = { pendingDeleteMessage = msg },
                 )
@@ -1734,6 +1738,10 @@ private fun MessageBubble(
      *  — at LoRa speeds the rate is the health signal) rather than
      *  looking hung. */
     sendProgress: io.github.thatsfguy.reticulum.android.ui.TransferProgress? = null,
+    /** What the engine is doing with this outgoing message right now
+     *  ("connecting · try 2/3"), or null. No default, so a new call
+     *  site has to decide where it comes from. */
+    sendStatus: String?,
     /** Off-row attachment store. When this row carries an
      *  `imageToken` / `attachmentToken`, the bubble decodes the
      *  image (downsampled) and loads the file payload from here.
@@ -2143,6 +2151,24 @@ private fun MessageBubble(
                 if (outgoing) {
                     Spacer(Modifier.width(6.dp))
                     Text(stateGlyph(msg.state), style = MaterialTheme.typography.bodySmall, color = fg.copy(alpha = 0.7f))
+                    // What the send is doing, while it is still going:
+                    // a retry or a slow link is visible instead of a
+                    // glyph that never changes. "sent" is included
+                    // because a message sent without a link stays
+                    // "sent" while it waits for its receipt and retries.
+                    val inFlight = msg.state != "delivered" && msg.state != "failed"
+                    val statusText = if (inFlight) sendStatus ?: queuedReason(msg) else null
+                    if (statusText != null) {
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = fg.copy(alpha = 0.7f),
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
                     // In-flight Resource (image / file) progress. Hidden
                     // once the row reaches a terminal state — the
                     // engine emits a clear on success (sendResource's
@@ -2546,6 +2572,18 @@ private fun Avatar(label: String, seed: String) {
 private fun formatTime(epochMs: Long): String {
     val cal = java.util.Calendar.getInstance().apply { timeInMillis = epochMs }
     return "%02d:%02d".format(cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE))
+}
+
+/** Why a queued message is waiting, from its stored lastError, for
+ *  a bubble with no live status (e.g. after an app restart). */
+private fun queuedReason(msg: io.github.thatsfguy.reticulum.store.StoredMessage): String? {
+    if (msg.state != "queued") return null
+    val err = msg.lastError ?: return null
+    return when {
+        "announce" in err -> "waiting for their announce"
+        "transport" in err -> "waiting for a connection"
+        else -> null
+    }
 }
 
 private fun stateGlyph(state: String?): String = when (state) {

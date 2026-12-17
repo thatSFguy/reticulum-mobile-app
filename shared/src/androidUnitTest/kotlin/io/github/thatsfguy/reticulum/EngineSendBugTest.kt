@@ -81,10 +81,12 @@ class EngineSendBugTest {
             hopCount = 1,
         ))
 
+        val statuses = mutableListOf<String?>()
         val captured = mutableListOf<String>()
         val collectorJob = launch {
             engine.events.collect { ev ->
                 if (ev is ReticulumEngine.EngineEvent.Log) captured.add(ev.line)
+                if (ev is ReticulumEngine.EngineEvent.SendStatus) statuses.add(ev.label)
             }
         }
         yield()
@@ -107,6 +109,8 @@ class EngineSendBugTest {
             captured.none { "✓ delivered" in it },
             "must NOT log delivered when no transport was available",
         )
+        assertEquals(listOf<String?>("waiting for a connection"), statuses,
+            "the bubble must say why the message is waiting")
         drainTestScope(engine)
     }
 
@@ -176,10 +180,12 @@ class EngineSendBugTest {
             hopCount = 1,
         ))
 
+        val statuses = mutableListOf<String?>()
         val captured = mutableListOf<String>()
         val collectorJob = launch {
             engine.events.collect { ev ->
                 if (ev is ReticulumEngine.EngineEvent.Log) captured.add(ev.line)
+                if (ev is ReticulumEngine.EngineEvent.SendStatus) statuses.add(ev.label)
             }
         }
         yield()
@@ -219,6 +225,10 @@ class EngineSendBugTest {
         assertTrue(
             captured.any { "transport detached" in it || "no transport" in it },
             "expected explicit log about transport-detached-at-retry; got: $captured",
+        )
+        assertTrue(
+            statuses.containsAll(listOf("sending without a link", "waiting for a receipt")),
+            "the bubble must follow the send through its stages; got: $statuses",
         )
         transport.disconnect()
         drainTestScope(engine)

@@ -51,6 +51,9 @@ import kotlinx.coroutines.withContext
  * That fixes the "blank Messages tab on unlock until I switch tabs"
  * symptom.
  */
+/** Most send-status labels the ViewModel keeps (one per message). */
+private const val SEND_STATUS_MAX = 64
+
 class ReticulumViewModel : ViewModel() {
 
     private val _service = MutableStateFlow<ReticulumService?>(null)
@@ -113,6 +116,14 @@ class ReticulumViewModel : ViewModel() {
      *  time-served bytes / advertised total so the bubble renders
      *  `↑ 47% · 215 B/s · ~1.3 min` while a row is still in
      *  `sending`/`queued`. */
+    /** What each outgoing message is doing right now ("connecting ·
+     *  try 2/3"), keyed by message id, from
+     *  [ReticulumEngine.EngineEvent.SendStatus]. In memory only: the
+     *  bubble shows it beside the state glyph while the row is neither
+     *  delivered nor failed, so a retrying send is visibly in progress. */
+    private val _sendStatus = MutableStateFlow<Map<Long, String>>(emptyMap())
+    val sendStatus: StateFlow<Map<Long, String>> = _sendStatus.asStateFlow()
+
     private val _outboundResourceProgress = MutableStateFlow<Map<Long, TransferProgress>>(emptyMap())
     val outboundResourceProgress: StateFlow<Map<Long, TransferProgress>> = _outboundResourceProgress.asStateFlow()
 
@@ -554,6 +565,14 @@ class ReticulumViewModel : ViewModel() {
                     // per-hub session state; it stays out of the
                     // diagnostics log (the engine logs it to logcat).
                     is ReticulumEngine.EngineEvent.RrcActivity -> handleRrcActivity(ev)
+                    is ReticulumEngine.EngineEvent.SendStatus -> _sendStatus.update { current ->
+                        val label = ev.label
+                        // Bounded: entries for long-finished sends are
+                        // never shown, so keep only the most recent.
+                        if (label == null) current - ev.messageId
+                        else (current - ev.messageId + (ev.messageId to label)).entries
+                            .toList().takeLast(SEND_STATUS_MAX).associate { it.key to it.value }
+                    }
                     is ReticulumEngine.EngineEvent.ResourceProgress -> {
                         _outboundResourceProgress.update { current ->
                             // Drop on completion (>=100) so the bubble
