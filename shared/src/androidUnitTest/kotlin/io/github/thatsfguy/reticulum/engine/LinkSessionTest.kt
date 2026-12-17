@@ -151,6 +151,11 @@ class LinkSessionTest {
         session.handlePacket(parsePacket(wrongPacket)!!)
         testScheduler.runCurrent()
         assertTrue(req.isActive, "deferred must still be pending after a wrong-id RESPONSE")
+        // Issue #67: the "no body" error must say which check failed.
+        assertTrue(
+            "dropped: RESPONSE request_id mismatch" in session.diagnosticSummary(),
+            "diagnostic must name the drop reason, got: ${session.diagnosticSummary()}",
+        )
 
         // Now deliver the RESPONSE with the correct id. Must resolve.
         val correctId = expectedRequestIdOf(sentPackets.first(), link)
@@ -1240,6 +1245,152 @@ class LinkSessionTest {
             "dispose() must cancel the keepalive loop — got ${sentPackets.size} packets")
     }
 
+    // ---- §6.7.2 staleness on the wall clock (issue #69) ---------------
+    //
+    // After the phone slept, a cached LXMF link that had been silent
+    // for 1294 s (stale limit 720 s) was still ACTIVE and was reused,
+    // costing four proof timeouts. The wall clock (nowMs) runs during
+    // sleep; the coroutine clock does not. These tests move the two
+    // apart on purpose.
+
+    @Test fun `keepaliveIntervalMs follows the SPEC clamp`() = runTest {
+        val (session, link, _) = newActiveLinkSession()
+        assertEquals(360_000L, session.keepaliveIntervalMs(), "no RTT yet → KEEPALIVE_MAX")
+        link.rttSeconds = 6.0
+        assertEquals(360_000L, session.keepaliveIntervalMs(), "6 s × 205.7 clamps to 360 s")
+        link.rttSeconds = 1.0
+        assertEquals(205_700L, session.keepaliveIntervalMs())
+        link.rttSeconds = 0.01
+        assertEquals(5_000L, session.keepaliveIntervalMs(), "clamped up to KEEPALIVE_MIN")
+    }
+
+    @Test fun `closeIfStale closes a link silent past 2x keepalive on the wall clock`() = runTest {
+        var now = 1_700_000_000_000L
+        val (session, link, _) = newActiveLinkSession(clock = { now })
+        link.establishedAtMs = now
+        link.rttSeconds = 6.0  // keepalive 360 s, stale limit 720 s
+
+        now += 700_000L
+        assertEquals(false, session.closeIfStale(), "inside the stale limit")
+        assertEquals(LinkState.ACTIVE, link.state)
+
+        now += 594_000L  // 1294 s idle, as in the issue's log
+        assertEquals(true, session.closeIfStale(), "past the stale limit")
+        assertEquals(LinkState.CLOSED, link.state, "a stale link must not stay ACTIVE for reuse")
+        assertEquals(false, session.closeIfStale(), "second call is a no-op")
+    }
+
+    @Test fun `inbound traffic resets the staleness anchor`() = runTest {
+        var now = 1_700_000_000_000L
+        val (session, link, _) = newActiveLinkSession(clock = { now })
+        link.establishedAtMs = now
+        now += 600_000L
+        // A pong (or any link packet) arrives.
+        val pong = buildPacket(
+            destType = DEST_LINK,
+            packetType = PACKET_DATA,
+            destHash = link.linkId!!,
+            context = io.github.thatsfguy.reticulum.protocol.CTX_KEEPALIVE,
+            payload = byteArrayOf(0xFE.toByte()),
+        )
+        session.handlePacket(parsePacket(pong)!!)
+        assertEquals(0L, session.inboundIdleMs())
+        now += 600_000L
+        assertEquals(false, session.closeIfStale(), "600 s since the pong is inside 720 s")
+        assertEquals(LinkState.ACTIVE, link.state)
+    }
+
+    @Test fun `keepalive loop notices a wall-clock jump within 30 s, not a full window`() = runTest {
+        var now = 1_700_000_000_000L
+        val (session, link, _) = newActiveLinkSession(clock = { now })
+        link.establishedAtMs = now
+        link.rttSeconds = 6.0
+        session.startKeepalive(this)
+        testScheduler.runCurrent()
+
+        // The phone sleeps: 1294 s pass on the wall clock while the
+        // coroutine clock stands still.
+        now += 1_294_000L
+        // Once awake, the loop's current slice ends within 30 s, then the
+        // §6.7.2 5 s grace runs before teardown.
+        testScheduler.advanceTimeBy(36_000L)
+        testScheduler.runCurrent()
+        assertEquals(LinkState.CLOSED, link.state,
+            "loop must re-read the wall clock within 30 s of waking, not finish a 360 s delay first")
+        session.stopKeepalive()
+    }
+
+    @Test fun `inbound packet during the stale grace keeps the link ACTIVE`() = runTest {
+        var now = 1_700_000_000_000L
+        val (session, link, _) = newActiveLinkSession(clock = { now })
+        link.establishedAtMs = now
+        link.rttSeconds = 6.0
+        session.startKeepalive(this)
+        testScheduler.runCurrent()
+
+        now += 800_000L                       // past the 720 s stale limit
+        testScheduler.advanceTimeBy(30_500L)  // loop wakes, enters the grace
+        testScheduler.runCurrent()
+        assertEquals(LinkState.ACTIVE, link.state, "grace must not tear down at once")
+
+        session.handlePacket(parsePacket(keepalivePong(link))!!)
+        testScheduler.advanceTimeBy(6_000L)
+        testScheduler.runCurrent()
+        assertEquals(LinkState.ACTIVE, link.state, "traffic inside the grace returns the link to ACTIVE")
+        session.stopKeepalive()
+    }
+
+    @Test fun `markDead sends a LINKCLOSE carrying the encrypted link_id, once`() = runTest {
+        val (session, link, sentPackets) = newActiveLinkSession()
+        session.markDead("test")
+        assertEquals(LinkState.CLOSED, link.state)
+        assertEquals(1, sentPackets.size, "one LINKCLOSE")
+        val close = parsePacket(sentPackets[0])!!
+        assertEquals(PACKET_DATA, close.packetType)
+        assertEquals(io.github.thatsfguy.reticulum.protocol.CTX_LINKCLOSE, close.context)
+        assertEquals(DEST_LINK, close.destType)
+        assertContentEquals(link.linkId, close.destHash)
+        assertContentEquals(
+            link.linkId,
+            TokenCrypto(TestVectors.crypto).decryptWithDerivedKey(close.payload, link.derivedKey!!),
+            "§6.7.3 body is the link_id, Token-encrypted",
+        )
+        session.markDead("again")
+        assertEquals(1, sentPackets.size, "a closed link sends no second LINKCLOSE")
+    }
+
+    @Test fun `inbound LINKCLOSE with our link_id closes the link and fails waiters`() = runTest {
+        val (session, link, _) = newActiveLinkSession()
+        val pending = async { session.request(ByteArray(16), null, 60_000L) }
+        testScheduler.runCurrent()
+        session.handlePacket(parsePacket(linkClose(link, link.linkId!!))!!)
+        assertEquals(LinkState.CLOSED, link.state)
+        assertNull(pending.await(), "an in-flight request returns at once, not at its timeout")
+        assertTrue(testScheduler.currentTime < 60_000L)
+    }
+
+    @Test fun `inbound LINKCLOSE with a different body is ignored`() = runTest {
+        val (session, link, _) = newActiveLinkSession()
+        session.handlePacket(parsePacket(linkClose(link, ByteArray(16) { 0x11 }))!!)
+        assertEquals(LinkState.ACTIVE, link.state, "§6.7.3 auth check: body must equal link_id")
+    }
+
+    private fun keepalivePong(link: Link): ByteArray = buildPacket(
+        destType = DEST_LINK,
+        packetType = PACKET_DATA,
+        destHash = link.linkId!!,
+        context = io.github.thatsfguy.reticulum.protocol.CTX_KEEPALIVE,
+        payload = byteArrayOf(0xFE.toByte()),
+    )
+
+    private suspend fun linkClose(link: Link, body: ByteArray): ByteArray = buildPacket(
+        destType = DEST_LINK,
+        packetType = PACKET_DATA,
+        destHash = link.linkId!!,
+        context = io.github.thatsfguy.reticulum.protocol.CTX_LINKCLOSE,
+        payload = TokenCrypto(TestVectors.crypto).encryptWithDerivedKey(body, link.derivedKey!!),
+    )
+
     private fun expectedRequestIdOf(sentPacket: ByteArray, @Suppress("UNUSED_PARAMETER") link: Link): ByteArray {
         val parsed = parsePacket(sentPacket)!!
         return kotlinx.coroutines.runBlocking {
@@ -1315,6 +1466,7 @@ class LinkSessionTest {
 
     private fun TestScope.newActiveLinkSession(
         onLinkData: (suspend (ByteArray) -> Unit)? = null,
+        clock: () -> Long = { 1_700_000_000_000L },
     ): TestRig {
         val sentPackets = mutableListOf<ByteArray>()
         val crypto = TestVectors.crypto
@@ -1339,7 +1491,7 @@ class LinkSessionTest {
             link = link,
             crypto = crypto,
             sender = { packet -> sentPackets.add(packet) },
-            nowMs = { 1_700_000_000_000L },
+            nowMs = clock,
             logger = { },
             onLinkData = onLinkData,
         )

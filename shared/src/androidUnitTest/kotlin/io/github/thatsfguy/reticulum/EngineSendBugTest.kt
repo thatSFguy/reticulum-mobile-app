@@ -5,6 +5,7 @@ import io.github.thatsfguy.reticulum.crypto.computeDestinationHash
 import io.github.thatsfguy.reticulum.engine.ReticulumEngine
 import io.github.thatsfguy.reticulum.protocol.PACKET_ANNOUNCE
 import io.github.thatsfguy.reticulum.protocol.PACKET_LINKREQ
+import io.github.thatsfguy.reticulum.protocol.MTU
 import io.github.thatsfguy.reticulum.protocol.parsePacket
 import io.github.thatsfguy.reticulum.store.DestinationRepository
 import io.github.thatsfguy.reticulum.store.IdentityRepository
@@ -613,6 +614,48 @@ class EngineSendBugTest {
         assertEquals(1, parsed.transportType, "transport_type must be TRANSPORT (1) for HEADER_2 forwarded DATA")
         kotlin.test.assertContentEquals(transitId, parsed.transportId, "transport_id must equal the cached nextHop")
         kotlin.test.assertContentEquals(bobDest, parsed.destHash, "dest_hash must follow the transport_id slot intact")
+
+        transport.disconnect()
+        drainTestScope(engine)
+    }
+
+    // SPEC §4.5: no packet over Reticulum.MTU is ever emitted. When the
+    // link path fails, a long text used to go out as an oversized
+    // opportunistic packet that every LoRa hop drops, then retry 5 times.
+
+    @Test fun `long text whose link fails is marked failed and never sent over the MTU`() = runTest {
+        val (engine, repos) = newEngine()
+        val transport = FakeTransport()
+        engine.attach(transport, ReticulumEngine.TransportKind.Tcp)
+
+        val bob = Identity(TestVectors.crypto).also { it.generate() }
+        val bobDest = computeDestinationHash(TestVectors.crypto, "lxmf.delivery", bob.hash!!)
+        repos.dest.upsertFromAnnounce(StoredDestination(
+            hash = bobDest.toHex(),
+            identityHash = bob.hash!!.toHex(),
+            publicKey = bob.publicKey,
+            destHash = bobDest,
+            nameHash = ByteArray(0),
+            ratchetPub = bob.ratchetPubKey,
+            displayName = "Bob",
+            appName = "lxmf.delivery",
+            appLabel = null,
+            telemetry = null,
+            lat = null, lon = null,
+            appDataHex = "",
+            lastSeen = 0,
+            rssi = null,
+            favorite = true,
+            source = "test",
+            hopCount = 1,
+            nextHop = null,
+        ))
+
+        val msgId = engine.sendMessage(bobDest.toHex(), "x".repeat(800))
+
+        val oversized = transport.sentPackets.filter { it.size > MTU }
+        assertTrue(oversized.isEmpty(), "no packet over $MTU B may be sent; got ${oversized.map { it.size }}")
+        assertEquals("failed", repos.msg.getById(msgId)?.state)
 
         transport.disconnect()
         drainTestScope(engine)

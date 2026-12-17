@@ -1261,9 +1261,13 @@ class ReticulumEngine(
      *   - [TransportKind.Tcp] internet hub: 60 min — at/above any hub's
      *     rate-limit (e.g. rns.michmesh.net = 15 min) so we stay clear of
      *     the grace/penalty edge on stricter hubs too.
-     *   - RF/LoRa (Ble/BtClassic/Usb): 60 min — no transport
-     *     node enforcing limits here, but LoRa airtime is scarce so it's
-     *     also conservative.
+     *   - RF/LoRa (Ble/BtClassic/Usb): 10 min — no transport node
+     *     enforces limits here. SPEC §9.7 recommends 5–10 min for LoRa
+     *     and mobile clients, and since RNS 1.6 a leaf forgets a path
+     *     unused for 12 min (UNUSED_PATH_LINGER_LEAF), so an hourly
+     *     announce left peers re-learning our path with a `path?` before
+     *     most first messages. One ~400 B announce per 10 min is a small
+     *     share of LoRa airtime.
      *   - [TransportKind.KissTcp] software-modem TNC (modem73 etc.): RF —
      *     the TCP hop is only localhost; the bytes go out over a ham radio
      *     at hundreds of bps to a few kbps, so airtime is scarcer still.
@@ -1273,7 +1277,7 @@ class ReticulumEngine(
         TransportKind.Ble,
         TransportKind.BtClassic,
         TransportKind.Usb,
-        TransportKind.KissTcp -> 60 * 60_000L
+        TransportKind.KissTcp -> 10 * 60_000L
     }
 
     /** True for direct RF/LoRa transports (everything except the TCP
@@ -2197,6 +2201,9 @@ class ReticulumEngine(
         // help). Mirrors Browser.py:1167-1213 — reuse if dest matches
         // and link is still ACTIVE; identify state must also match
         // because Browser fires identify once at link-up.
+        // Wall-clock staleness first (§6.7.2): the keepalive loop can
+        // lag after the phone sleeps (issue #69).
+        sessionsLock.withLock { nomadLinks[destinationHash] }?.session?.closeIfStale()
         val reused = sessionsLock.withLock {
             nomadLinks[destinationHash]?.takeIf {
                 it.session.link.state == io.github.thatsfguy.reticulum.link.LinkState.ACTIVE &&
@@ -2428,6 +2435,9 @@ class ReticulumEngine(
         // nomadLinks — same logic as fetchNomadPage. Saves the LRPROOF
         // round-trip when the user just opened the page that linked
         // to this file.
+        // Wall-clock staleness first (§6.7.2): the keepalive loop can
+        // lag after the phone sleeps (issue #69).
+        sessionsLock.withLock { nomadLinks[destinationHash] }?.session?.closeIfStale()
         val reused = sessionsLock.withLock {
             nomadLinks[destinationHash]?.takeIf {
                 it.session.link.state == io.github.thatsfguy.reticulum.link.LinkState.ACTIVE &&
@@ -4525,6 +4535,21 @@ class ReticulumEngine(
             )
         }
         val packet = buildOpportunistic(dest)
+        // SPEC §4.5 (Packet.pack): a packet over Reticulum.MTU is never
+        // emitted. An RNode or any LoRa hop drops it, so retrying only
+        // burns five waits for a proof that can't come. Upstream LXMF
+        // sends a body this size over a link only, and fails the
+        // message when the link fails; do the same.
+        if (packet.size > MTU) {
+            _events.tryEmit(EngineEvent.Log(
+                "msg #$msgId: ✗ ${packet.size}B exceeds the ${MTU}B MTU — too long to send without a link"
+            ))
+            messageRepo.updateState(
+                msgId, state = "failed", lastAttempt = nowMs(),
+                lastError = "Too long to send without a link; the link to this contact failed",
+            )
+            return msgId
+        }
         // Pre-compute the FULL packet hash and store it as 64 hex
         // chars so the PROOF handler can both (a) match the inbound
         // proof's truncated 16-byte dest_hash via prefix lookup, AND
@@ -4634,7 +4659,13 @@ class ReticulumEngine(
                     }
                     route = destinationRepo.get(dest.hash)?.takeIf { it.publicKey.size == 64 } ?: route
                     _events.tryEmit(EngineEvent.Log("msg #$msgId: retry $actions/$limit (no proof yet)"))
-                    runCatching { sendToDestination(dest.hash, buildOpportunistic(route)) }
+                    // A new route can add a HEADER_2 transport_id (16 B);
+                    // never emit past the MTU (§4.5).
+                    runCatching {
+                        val retryPacket = buildOpportunistic(route)
+                        check(retryPacket.size <= MTU) { "${retryPacket.size}B exceeds the ${MTU}B MTU" }
+                        sendToDestination(dest.hash, retryPacket)
+                    }
                         .onSuccess { messageRepo.updateState(msgId, attempts = actions, lastAttempt = nowMs()) }
                         .onFailure {
                             _events.tryEmit(EngineEvent.Log("msg #$msgId: ✗ retry $actions threw: ${it::class.simpleName}: ${it.message}"))
@@ -4857,6 +4888,11 @@ class ReticulumEngine(
         var pathRetried = false
         var linkDied = false
         for (attempt in 1..maxAttempts) {
+            // ACTIVE is only as fresh as the keepalive loop's last pass,
+            // and that loop lags the wall clock after the phone sleeps.
+            // Check §6.7.2 staleness here so a link silent past its stale
+            // limit is replaced instead of reused (issue #69).
+            sessionsLock.withLock { lxmfLinks[dest.hash] }?.session?.closeIfStale()
             val reused = sessionsLock.withLock {
                 lxmfLinks[dest.hash]?.takeIf {
                     // ACTIVE alone isn't liveness: nothing flips the state
@@ -4926,6 +4962,13 @@ class ReticulumEngine(
             // sub-second rtt) and capped at the hop-scaled patience.
             // A miss is cheap now — the retry resends one packet on the
             // still-ACTIVE link.
+            // A reused link that had been quiet for over a keepalive
+            // interval before this send has no recent evidence the peer
+            // still holds it. If the proof then times out too, treat it
+            // as dead rather than retrying on it (issue #69).
+            val sendStartedAt = nowMs()
+            val quietBeforeSend = session.inboundIdleMs(sendStartedAt) > session.keepaliveIntervalMs()
+
             val effectiveDataTimeout = run {
                 val rttMs = (session.link.rttSeconds * 1000).toLong()
                 if (rttMs > 0) (rttMs * 8 + 15_000L).coerceIn(30_000L, dataProofTimeout)
@@ -4961,7 +5004,16 @@ class ReticulumEngine(
             // side proved it recently — odds are the data or its proof
             // was lost to collision, so keep the link cached and let the
             // next attempt resend on it. Only a dead link forces a fresh
-            // establishment.
+            // establishment. A link that was already quiet before the
+            // send, and that stayed silent through the whole attempt,
+            // gets no such benefit of the doubt.
+            val heardDuringSend = session.inboundIdleMs() < nowMs() - sendStartedAt
+            if (quietBeforeSend && !heardDuringSend) {
+                session.markDead(
+                    "link quiet ${session.inboundIdleMs() / 1000}s and DATA unproven — " +
+                        "treating as dead"
+                )
+            }
             val stillActive =
                 session.link.state == io.github.thatsfguy.reticulum.link.LinkState.ACTIVE &&
                     linkKinds[session.link.linkId!!.toHex()]?.let { k -> transports[k] != null } == true
@@ -6143,6 +6195,18 @@ class ReticulumEngine(
         }
     }
 
+    /** §7.2.6 step 4 dedup table for path requests addressed to us:
+     *  `dest || tag` keys, FIFO-capped at the leaf-appropriate 256. */
+    private val seenPathRequests = LinkedHashSet<String>()
+    private val seenPathRequestsLock = Mutex()
+
+    /** Records [key]; false if it was already seen. */
+    private suspend fun rememberPathRequest(key: String): Boolean = seenPathRequestsLock.withLock {
+        if (!seenPathRequests.add(key)) return@withLock false
+        if (seenPathRequests.size > 256) seenPathRequests.remove(seenPathRequests.first())
+        true
+    }
+
     private suspend fun handleData(pkt: io.github.thatsfguy.reticulum.protocol.Packet, rssi: Int?, kind: TransportKind) {
         val ourDest = ourDestHash()
 
@@ -6154,14 +6218,24 @@ class ReticulumEngine(
         // BLE, all silently dropped by the destHash mismatch below.
         val pathReqDest = computeDestinationHash(crypto, "rnstransport.path.request", ByteArray(0))
         if (pkt.destHash.contentEquals(pathReqDest)) {
-            val target = parsePathRequestTarget(pkt.payload)
-            if (target == null) {
-                _events.tryEmit(EngineEvent.Log("path? rx malformed (${pkt.payload.size}B)"))
+            val request = parsePathRequest(pkt.payload)
+            if (request == null) {
+                _events.tryEmit(EngineEvent.Log("path? rx invalid size (${pkt.payload.size}B) — dropped"))
                 return
             }
+            val target = request.target
             if (target.contentEquals(ourDest)) {
-                _events.tryEmit(EngineEvent.Log("path? rx for us — re-announcing as PATH_RESPONSE"))
-                runCatching { sendAnnounce(asPathResponse = true) }.onFailure {
+                // §7.2.6 step 4: answer each (dest, tag) once. Relay
+                // re-forwards and the same request heard over several
+                // transports otherwise each cost a full ~400 B announce,
+                // about a second of LoRa airtime apiece.
+                if (!rememberPathRequest(request.dedupKey)) {
+                    _events.tryEmit(EngineEvent.Log("path? rx for us — duplicate tag, ignored"))
+                    return
+                }
+                // §7.2.6 step 5: answer on the receiving interface only.
+                _events.tryEmit(EngineEvent.Log("path? rx for us on $kind — re-announcing as PATH_RESPONSE"))
+                runCatching { sendAnnounceOn(kind, asPathResponse = true) }.onFailure {
                     _events.tryEmit(EngineEvent.Log("re-announce on path? failed: ${it.message}"))
                 }
             } else {

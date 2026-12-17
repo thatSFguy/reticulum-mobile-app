@@ -7,6 +7,7 @@ import io.github.thatsfguy.reticulum.link.Link
 import io.github.thatsfguy.reticulum.link.LinkState
 import io.github.thatsfguy.reticulum.link.computePacketFullHash
 import io.github.thatsfguy.reticulum.protocol.parsePacket
+import io.github.thatsfguy.reticulum.protocol.CTX_LINKCLOSE
 import io.github.thatsfguy.reticulum.protocol.CTX_LRPROOF
 import io.github.thatsfguy.reticulum.protocol.CTX_LRRTT
 import io.github.thatsfguy.reticulum.protocol.CTX_NONE
@@ -59,6 +60,21 @@ interface LinkPump {
      *  fired yet (e.g. `activeSessions.clear()` on identity reset). */
     fun dispose() {}
 }
+
+/** SPEC §6.7.1 `KEEPALIVE_MIN` / `KEEPALIVE_MAX`, in ms. */
+private const val KEEPALIVE_MIN_MS = 5_000L
+private const val KEEPALIVE_MAX_MS = 360_000L
+
+/** Longest single sleep in the keepalive loop, so a wall-clock jump
+ *  (phone asleep) is noticed within this long of waking. */
+private const val KEEPALIVE_RECHECK_MS = 30_000L
+
+/** Fails a [LinkSession.request] wait when the link closes under it. */
+internal class LinkClosedException(reason: String) : Exception(reason)
+
+/** SPEC §6.7.2 STALE → CLOSED grace: any inbound link packet within
+ *  this window returns a stale link to ACTIVE. */
+private const val STALE_GRACE_MS = 5_000L
 
 /**
  * Initiator-side driver for a single Reticulum Link, plus the simple
@@ -243,6 +259,10 @@ class LinkSession internal constructor(
     //   - LRPROOF only, no LRRTT → responder accepted but didn't transition
     //   - resource started, didn't complete → mid-stream drop (TCP bounce)
     private val rxByContext = mutableMapOf<Int, Int>()
+    // Why the last inbound RESPONSE was discarded, if one was. Shown in
+    // [diagnosticSummary] so a "no body" error says which check failed
+    // without needing the log (issue #67).
+    private var lastResponseDrop: String? = null
     private var firstRxAt: Long = -1L
     private var lastRxAt: Long = -1L
     // Resource-progress counters now live on [resourceReceiver]; the
@@ -267,7 +287,13 @@ class LinkSession internal constructor(
         val resourceNote = if (resourceReceiver.advParts > 0) {
             ", resource: ${resourceReceiver.chunksReceived}/${resourceReceiver.advParts} parts (${resourceReceiver.advBytes}B advertised)"
         } else ""
-        return "rx [$ctxParts]; first ${firstAge / 1000}s ago, last ${lastAge / 1000}s ago$resourceNote"
+        val dropNote = lastResponseDrop?.let { "; dropped: $it" } ?: ""
+        return "rx [$ctxParts]; first ${firstAge / 1000}s ago, last ${lastAge / 1000}s ago$resourceNote$dropNote"
+    }
+
+    private fun dropResponse(reason: String) {
+        logger(reason)
+        lastResponseDrop = reason
     }
 
     private fun handleDataProof(pkt: Packet) {
@@ -425,6 +451,8 @@ class LinkSession internal constructor(
         return try {
             withTimeout(timeoutMs) { d.await() }
         } catch (_: TimeoutCancellationException) {
+            null
+        } catch (_: LinkClosedException) {
             null
         } finally {
             responseDeferred = null
@@ -870,15 +898,6 @@ class LinkSession internal constructor(
         resourceReceiver.attachScope(scope)
         if (keepaliveJob?.isActive == true) return
         keepaliveJob = scope.launch {
-            // SPEC §6.7.1 constants. Express as ms so we can integer-
-            // arithmetic with nowMs() directly.
-            val keepaliveMinMs = 5_000L
-            val keepaliveMaxMs = 360_000L
-            // RTT scale factor — derived from upstream's clamp:
-            // KEEPALIVE_MAX / KEEPALIVE_MAX_RTT = 360s / 1.75s = 205.71...
-            // Multiplying by ms and then dividing back to ms means the
-            // constant is unitless; rttSeconds × 205.7 × 1000 ms.
-            val rttScale = 205.7
             // Self-ping cadence anchor. Upstream RNS Link.__watchdog_job
             // (RNS/Link.py:751-821) gates the next ping on BOTH
             // `last_inbound` AND `last_keepalive_sent` — if the
@@ -893,26 +912,22 @@ class LinkSession internal constructor(
             // link genuinely staying alive.
             var lastKeepaliveSentAt = -1L
             while (isActive && link.state == LinkState.ACTIVE) {
-                val rtt = link.rttSeconds
-                val keepaliveMs = if (rtt > 0.0) {
-                    val computed = (rtt * rttScale * 1000.0).toLong()
-                    min(max(computed, keepaliveMinMs), keepaliveMaxMs)
-                } else {
-                    keepaliveMaxMs  // before first RTT
-                }
-
-                val now = nowMs()
+                val keepaliveMs = keepaliveIntervalMs()
                 // Staleness (§6.7): a healthy link answers our keepalive
                 // ping with a pong that refreshes lastRxAt. Two full
                 // keepalive windows with NO inbound at all means the link
                 // is dead — close it and notify, so a stale link stops
                 // showing as connected.
-                if (lastRxAt > 0 && now - lastRxAt > keepaliveMs * 2) {
-                    logger("link stale — no inbound for ${(now - lastRxAt) / 1000}s; closing")
-                    link.state = LinkState.CLOSED
-                    runCatching { onClosed?.invoke("keepalive timeout") }
-                    break
+                // §6.7.2: a stale link gets a 5 s grace in which any
+                // inbound link packet returns it to ACTIVE; only then is
+                // it torn down with a LINKCLOSE.
+                if (isStale()) {
+                    logger("link stale — no inbound for ${inboundIdleMs() / 1000}s; ${STALE_GRACE_MS / 1000}s grace")
+                    delay(STALE_GRACE_MS)
+                    if (closeIfStale()) break
+                    continue
                 }
+                val now = nowMs()
                 // The effective "last activity" anchor is the LATER of
                 // (inbound traffic, our own ping). This lets a healthy
                 // link with bidirectional pongs throttle on the pong
@@ -923,7 +938,13 @@ class LinkSession internal constructor(
                 val sinceAnchorMs = if (anchorMs > 0) now - anchorMs else keepaliveMs
                 val sleepMs = if (sinceAnchorMs >= keepaliveMs) 0L else keepaliveMs - sinceAnchorMs
                 if (sleepMs > 0) {
-                    delay(sleepMs)
+                    // Sleep in slices of at most 30 s, re-reading the wall
+                    // clock each time. `delay` runs on the monotonic clock,
+                    // which stops while the phone is asleep (we hold no
+                    // wake lock), so one long delay finished its whole
+                    // remaining window AFTER wake-up before noticing the
+                    // link had gone stale meanwhile (issue #69).
+                    delay(min(sleepMs, KEEPALIVE_RECHECK_MS))
                     continue  // re-check after sleep; lastRxAt may have advanced
                 }
 
@@ -967,6 +988,99 @@ class LinkSession internal constructor(
                 delay(min(keepaliveMs / 4, 30_000L))
             }
         }
+    }
+
+    /**
+     * This link's keepalive interval in ms (SPEC §6.7.1,
+     * `RNS/Link.py` `__update_keepalive`): `rtt × 205.7` clamped to
+     * [5 s, 360 s], or 360 s before the first RTT is measured.
+     */
+    fun keepaliveIntervalMs(): Long {
+        val rtt = link.rttSeconds
+        if (rtt <= 0.0) return KEEPALIVE_MAX_MS
+        // KEEPALIVE_MAX / KEEPALIVE_MAX_RTT = 360 s / 1.75 s = 205.71…
+        val computed = (rtt * 205.7 * 1000.0).toLong()
+        return min(max(computed, KEEPALIVE_MIN_MS), KEEPALIVE_MAX_MS)
+    }
+
+    /**
+     * Wall-clock ms since anything was last heard on this link. The
+     * anchor is §6.7.1's `max(last_inbound, last_proof, activated_at)`:
+     * [lastRxAt] counts every inbound packet including proofs, and
+     * [Link.establishedAtMs] stands in for `activated_at`. Zero when the
+     * link has no anchor yet.
+     */
+    fun inboundIdleMs(now: Long = nowMs()): Long {
+        val anchor = max(lastRxAt, link.establishedAtMs)
+        return if (anchor > 0) (now - anchor).coerceAtLeast(0) else 0L
+    }
+
+    /** True when this ACTIVE link has heard nothing for longer than the
+     *  §6.7.2 stale limit (`2 × keepalive`), by the wall clock. */
+    fun isStale(): Boolean {
+        if (link.state != LinkState.ACTIVE) return false
+        if (lastRxAt <= 0 && link.establishedAtMs <= 0) return false
+        return inboundIdleMs() > keepaliveIntervalMs() * 2
+    }
+
+    /**
+     * SPEC §6.7.2 staleness check against the wall clock: with no
+     * inbound for `2 × keepalive`, tear the link down (LINKCLOSE, then
+     * CLOSED) and fire [onClosed]. Returns true when it closed the link.
+     * The keepalive loop calls this after its grace period, and so do
+     * the engine's link-reuse paths before trusting a cached ACTIVE
+     * link, because the loop can lag behind the clock after the phone
+     * sleeps (issue #69).
+     */
+    suspend fun closeIfStale(): Boolean {
+        if (!isStale()) return false
+        markDead("link stale — no inbound for ${inboundIdleMs() / 1000}s; closing")
+        return true
+    }
+
+    /**
+     * Tear this link down from our side (§6.7.3 `Link.teardown`): send a
+     * LINKCLOSE so the peer drops its half now rather than at its own
+     * stale limit, mark it CLOSED, fail anything waiting on it, and fire
+     * [onClosed]. Used for stale links and for links the caller has
+     * evidence are dead sooner, such as a quiet link that then failed to
+     * prove a DATA packet. The keepalive loop sees the state change and
+     * exits by itself.
+     */
+    suspend fun markDead(why: String) {
+        if (link.state == LinkState.CLOSED) return
+        logger(why)
+        sendLinkClose()
+        closeLocally("keepalive timeout")
+    }
+
+    /** §6.7.3 wire form: DATA, `context = LINKCLOSE (0xFC)`, addressed
+     *  to the link_id, body = link_id Token-encrypted with the link key.
+     *  Best effort: a failed send still closes our side. */
+    private suspend fun sendLinkClose() {
+        val linkId = link.linkId ?: return
+        val key = link.derivedKey ?: return
+        runCatching {
+            val packet = buildPacket(
+                destType = DEST_LINK,
+                packetType = PACKET_DATA,
+                destHash = linkId,
+                context = CTX_LINKCLOSE,
+                payload = tokenCrypto.encryptWithDerivedKey(linkId, key),
+            )
+            sender(packet)
+            logger("→ LINKCLOSE")
+        }.onFailure { logger("LINKCLOSE send threw: ${it.message}") }
+    }
+
+    /** Mark CLOSED, fail every in-flight wait at once instead of letting
+     *  each run to its timeout, and notify [onClosed]. */
+    private suspend fun closeLocally(reason: String) {
+        link.state = LinkState.CLOSED
+        pendingDataProofs.values.toList().forEach { it.complete(false) }
+        pendingDataProofs.clear()
+        responseDeferred?.completeExceptionally(LinkClosedException(reason))
+        runCatching { onClosed?.invoke(reason) }
     }
 
     /** Cancel the keepalive loop. Idempotent — safe to call from
@@ -1309,12 +1423,12 @@ class LinkSession internal constructor(
             CTX_RESPONSE -> {
                 val plain = runCatching {
                     tokenCrypto.decryptWithDerivedKey(pkt.payload, link.derivedKey!!)
-                }.onFailure { logger("RESPONSE decrypt failed: ${it.message}") }.getOrNull() ?: return
+                }.onFailure { dropResponse("RESPONSE decrypt failed: ${it.message}") }.getOrNull() ?: return
                 val decoded = runCatching { MessagePack.decode(plain) }
-                    .onFailure { logger("RESPONSE msgpack decode failed: ${it.message}") }
+                    .onFailure { dropResponse("RESPONSE msgpack decode failed: ${it.message}") }
                     .getOrNull()
                 if (decoded !is List<*> || decoded.size < 2) {
-                    logger("RESPONSE shape unexpected: ${decoded?.let { it::class.simpleName }}")
+                    dropResponse("RESPONSE shape unexpected: ${decoded?.let { it::class.simpleName }}")
                     return
                 }
                 if (!matchesExpectedRequestId(decoded[0])) return
@@ -1338,7 +1452,26 @@ class LinkSession internal constructor(
             // no-op unless an onLinkData callback was wired in.
             CTX_NONE -> handleLinkData(pkt)
 
-            // Other contexts (KEEPALIVE, LINKCLOSE, etc.) are not yet
+            // §6.7.3: the responder tore the link down. Accept it only
+            // when the body decrypts to our link_id (the on-link auth
+            // check). Before this the close was ignored and the link
+            // stayed ACTIVE, so sends kept reusing a link the peer had
+            // already dropped (issue #69).
+            CTX_LINKCLOSE -> {
+                val key = link.derivedKey ?: return
+                val plain = runCatching { tokenCrypto.decryptWithDerivedKey(pkt.payload, key) }
+                    .onFailure { logger("LINKCLOSE decrypt failed: ${it.message}") }
+                    .getOrNull() ?: return
+                if (!plain.contentEquals(link.linkId)) {
+                    logger("LINKCLOSE body != link_id — ignoring (got ${plain.size}B)")
+                    return
+                }
+                if (link.state == LinkState.CLOSED) return
+                logger("← LINKCLOSE — peer closed the link")
+                closeLocally("peer closed link")
+            }
+
+            // Other contexts (KEEPALIVE, etc.) are not yet
             // exercised by the page-fetch / propagation flow. Silently
             // ignore. RESOURCE_REQ is handled above (added v1.1.18 for
             // Sideband interop).
@@ -1432,19 +1565,19 @@ class LinkSession internal constructor(
      */
     private fun matchesExpectedRequestId(envelopeId: Any?): Boolean {
         val expected = expectedRequestId ?: run {
-            logger("RESPONSE arrived with no in-flight request — dropping")
+            dropResponse("RESPONSE arrived with no in-flight request — dropping")
             return false
         }
         if (envelopeId !is ByteArray) {
-            logger("RESPONSE element [0] is not bytes (got ${envelopeId?.let { it::class.simpleName }}) — dropping")
+            dropResponse("RESPONSE element [0] is not bytes (got ${envelopeId?.let { it::class.simpleName }}) — dropping")
             return false
         }
         if (envelopeId.size != 16) {
-            logger("RESPONSE request_id wrong size (${envelopeId.size}B, expected 16) — dropping")
+            dropResponse("RESPONSE request_id wrong size (${envelopeId.size}B, expected 16) — dropping")
             return false
         }
         if (!envelopeId.contentEquals(expected)) {
-            logger("RESPONSE request_id mismatch — dropping (expected ${expected.toLogHex()}, got ${envelopeId.toLogHex()})")
+            dropResponse("RESPONSE request_id mismatch — dropping (expected ${expected.toLogHex()}, got ${envelopeId.toLogHex()})")
             return false
         }
         return true

@@ -156,8 +156,28 @@ fun shouldRotateRatchet(
  * silently dropped them all because handleData filtered on
  * pkt.destHash != ourDest).
  */
-fun parsePathRequestTarget(payload: ByteArray): ByteArray? =
-    if (payload.size < 16) null else payload.copyOfRange(0, 16)
+fun parsePathRequestTarget(payload: ByteArray): ByteArray? = parsePathRequest(payload)?.target
+
+/** An inbound path request's target destination and its 16-byte tag. */
+class PathRequest(val target: ByteArray, val tag: ByteArray) {
+    /** §7.2.2 dedup key: `dest_hash || tag`. */
+    val dedupKey: String get() = (target + tag).joinToString("") {
+        (it.toInt() and 0xFF).toString(16).padStart(2, '0')
+    }
+}
+
+/**
+ * SPEC §7.2.1 / §7.2.6 step 2: only 32 (`dest || tag`), 48
+ * (`dest || transport_id || tag`) and 64 bytes (the stamped form) are
+ * accepted. Anything else, including a tagless 16-byte request, is a
+ * protocol violation upstream and is dropped here too, since without a
+ * tag the request can't be deduplicated.
+ */
+fun parsePathRequest(payload: ByteArray): PathRequest? = when (payload.size) {
+    32 -> PathRequest(payload.copyOfRange(0, 16), payload.copyOfRange(16, 32))
+    48, 64 -> PathRequest(payload.copyOfRange(0, 16), payload.copyOfRange(32, 48))
+    else -> null
+}
 
 /**
  * Closure-style overload for callers (test code, future flows) that

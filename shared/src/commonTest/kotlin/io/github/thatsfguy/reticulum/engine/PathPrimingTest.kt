@@ -6,6 +6,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -96,29 +97,40 @@ class PathPrimingTest {
         assertContentEquals(target, parsePathRequestTarget(payload))
     }
 
-    @Test fun `parsePathRequestTarget tolerates extra trailing bytes - transport-instance variant`() {
-        // Transport-enabled originators append their own identity hash
-        // after the tag. We don't forward, so we ignore the extra bytes
-        // — but we must still recover the target correctly.
+    @Test fun `parsePathRequest reads the tag after transport_id in the 48 and 64 byte forms`() {
+        // SPEC §7.2.1: 48 = dest || transport_id || tag, 64 = that plus
+        // the 0xC1 flags + stamp extension.
         val target = ByteArray(16) { 0x55.toByte() }
-        val tagPlus = ByteArray(32) { 0xaa.toByte() }
-        assertContentEquals(target, parsePathRequestTarget(target + tagPlus))
+        val tid = ByteArray(16) { 0x66.toByte() }
+        val tag = ByteArray(16) { 0x77.toByte() }
+        for (payload in listOf(target + tid + tag, target + tid + tag + ByteArray(16))) {
+            val req = assertNotNull(parsePathRequest(payload), "${payload.size}B must parse")
+            assertContentEquals(target, req.target)
+            assertContentEquals(tag, req.tag)
+        }
+        val legacy = assertNotNull(parsePathRequest(target + tag))
+        assertContentEquals(tag, legacy.tag, "32-byte form: tag follows dest")
     }
 
-    @Test fun `parsePathRequestTarget returns null on short payload`() {
-        for (size in 0 until 16) {
-            assertNull(
-                parsePathRequestTarget(ByteArray(size)),
-                "payload of $size bytes must be rejected as too short",
-            )
+    @Test fun `parsePathRequestTarget refuses every size but 32 48 and 64`() {
+        // SPEC §7.2.6 step 2. A tagless 16-byte request can't be deduped,
+        // and upstream treats it and any other size as a protocol violation.
+        for (size in 0..80) {
+            val parsed = parsePathRequestTarget(ByteArray(size))
+            if (size == 32 || size == 48 || size == 64) {
+                assertNotNull(parsed, "$size bytes is a valid form")
+            } else {
+                assertNull(parsed, "$size bytes must be refused")
+            }
         }
     }
 
-    @Test fun `parsePathRequestTarget accepts exactly-16 payload - target only no tag`() {
-        // Defensive: even without the random tag, the target hash alone
-        // is enough to act on. Don't require the tag.
-        val target = ByteArray(16) { i -> (i + 1).toByte() }
-        assertContentEquals(target, parsePathRequestTarget(target))
+    @Test fun `path request dedup key is dest plus tag`() {
+        val target = ByteArray(16) { 1 }
+        val a = parsePathRequest(target + ByteArray(16) { 2 })!!
+        val b = parsePathRequest(target + ByteArray(16) { 3 })!!
+        assertTrue(a.dedupKey != b.dedupKey, "same dest, different tag → distinct requests")
+        assertEquals(a.dedupKey, parsePathRequest(target + ByteArray(16) { 2 })!!.dedupKey)
     }
 
     // Adaptive link timeouts (v0.1.47). The flat 45s used pre-v0.1.47
