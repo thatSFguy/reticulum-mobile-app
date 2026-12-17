@@ -33,7 +33,9 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlin.math.max
 import kotlin.math.min
@@ -143,6 +145,23 @@ class LinkSession internal constructor(
      *  for MVP. */
     private var resourcePrfDeferred: CompletableDeferred<Boolean>? = null
     private var pendingResourceHash: ByteArray? = null
+
+    /** §10.2 step 5 `expected_proof` of the segment in flight — a
+     *  RESOURCE_PRF is accepted only if its bytes [32:64] equal this
+     *  (§10.8, upstream `validate_proof`). */
+    private var pendingExpectedProof: ByteArray? = null
+
+    /** Bumped on every [advertiseSegment] — lets the §10.4 ADV watchdog
+     *  notice a new segment and reset its retry budget. */
+    private var advGeneration = 0
+
+    /** True once a valid RESOURCE_REQ for the current segment arrived
+     *  (upstream status ADVERTISED → TRANSFERRING); stops ADV retries. */
+    private var reqSeenThisSegment = false
+
+    /** Count of valid RESOURCE_REQs for our outbound Resource — the
+     *  progress signal a Resource-form REQUEST's idle wait watches. */
+    private var outboundActivity = 0L
 
     /** Cached chunks for the in-flight outbound Resource, indexed by
      *  the hex of their 4-byte hashmap entry. Used by
@@ -417,6 +436,16 @@ class LinkSession internal constructor(
         }
 
         val plaintext = MessagePack.encode(listOf(nowMs() / 1000.0, pathHash, data))
+
+        // §11.1: a packed request larger than the link's mdu cannot ride
+        // one packet — it goes as a Resource whose ADV carries `u` and
+        // `q = request_id`. Propagation `/get` round 2 hits this with as
+        // few as ~11 wanted ids (34 B each); one oversized packet would be
+        // dropped by every LoRa interface on the path.
+        if (plaintext.size > Resource.linkMduForMtu(link.mtu)) {
+            return requestAsResource(plaintext, timeoutMs)
+        }
+
         val ciphertext = tokenCrypto.encryptWithDerivedKey(plaintext, link.derivedKey!!)
         // Spec §12.5.2: packets addressed to a link_id MUST set
         // dest_type = LINK so a transit relay's link_table lookup fires.
@@ -447,16 +476,120 @@ class LinkSession internal constructor(
         // Clear stale metadata from the previous request — only fresh
         // file-response handling should populate this.
         lastResponseMetadata = null
+        val markAtSend = resourceReceiver.activityMark
         sender(packet)
         return try {
-            withTimeout(timeoutMs) { d.await() }
-        } catch (_: TimeoutCancellationException) {
+            awaitResponse(d, timeoutMs, markAtSend)
+        } catch (_: LinkClosedException) {
+            // §6.7.3: the link closed under the request; return at once.
             null
+        } finally {
+            responseDeferred = null
+            expectedRequestId = null
+        }
+    }
+
+    /**
+     * §11.1 Resource-form REQUEST. `request_id` is the truncated hash of
+     * the packed request itself — `SHA-256(packed_request)[:16]`
+     * (`RNS/Link.py:616`), NOT a packet hash: there is no single packet to
+     * hash. It rides the ADV's `q` with the `u` flag set, and the server
+     * echoes it as RESPONSE element [0] (§11.2).
+     *
+     * Two phases, mirroring upstream `RequestReceipt`: the request
+     * Resource must be proved (RESOURCE_PRF) first — that transfer's own
+     * ADV retries / REQ progress govern it — and only then does the
+     * response wait start, with the full [timeoutMs]
+     * (`request_resource_concluded` → `__resource_response_timeout`).
+     */
+    private suspend fun requestAsResource(packedRequest: ByteArray, timeoutMs: Long): ByteArray? {
+        if (resourcePrfDeferred != null) {
+            logger("REQUEST needs a Resource but another outbound Resource is in flight — not sent")
+            return null
+        }
+        val requestId = crypto.sha256(packedRequest).copyOfRange(0, 16)
+        expectedRequestId = requestId
+        // Arm before sending — a fast server can answer as soon as it has
+        // assembled the request, possibly before its PRF reaches us.
+        val d = CompletableDeferred<ByteArray>().also { responseDeferred = it }
+        lastResponseMetadata = null
+        val markAtSend = resourceReceiver.activityMark
+        logger("REQUEST ${packedRequest.size}B exceeds link mdu — sending as Resource (§11.1)")
+        return try {
+            val delivered = sendResourceInternal(
+                plain = packedRequest,
+                requestId = requestId,
+                isResponse = false,
+                onProgress = null,
+                // Upstream passes the request timeout to the request
+                // Resource (`RNS/Link.py:617` `timeout = timeout`), so its
+                // ADV watchdog waits `timeout + PROCESSING_GRACE`.
+                advTimeoutMs = timeoutMs + Resource.PROCESSING_GRACE_MS,
+            ) { prf ->
+                // Idle-based: give up only when the receiver has gone quiet
+                // (no RESOURCE_REQ) for a whole [timeoutMs]; the ADV
+                // watchdog separately fails the no-REQ-at-all case.
+                awaitWithIdleWindow(prf, timeoutMs, { outboundActivity }) { false }
+            }
+            if (!delivered) {
+                logger("REQUEST resource was not delivered")
+                if (d.isCompleted) d.await() else null
+            } else {
+                awaitResponse(d, timeoutMs, markAtSend)
+            }
         } catch (_: LinkClosedException) {
             null
         } finally {
             responseDeferred = null
             expectedRequestId = null
+        }
+    }
+
+    /**
+     * §11.5 response wait. [timeoutMs] bounds the wait for the response
+     * to START. Once a response Resource is arriving (upstream
+     * `RequestReceipt.RECEIVING`, `RNS/Link.py:1539-1542`) the request
+     * timeout no longer applies — the transfer's own progress governs: we
+     * keep waiting while parts / hashmap windows keep landing, and while
+     * the inbound stall watchdog is alive to abandon a stalled transfer
+     * (it releases [d] via `onAdvParseFailure`). Without a watchdog (no
+     * scope attached) a whole idle [timeoutMs] window ends the wait.
+     */
+    private suspend fun awaitResponse(
+        d: CompletableDeferred<ByteArray>,
+        timeoutMs: Long,
+        markAtSend: Long,
+    ): ByteArray? {
+        var lastMark = markAtSend
+        while (true) {
+            val r = withTimeoutOrNull(timeoutMs) { d.await() }
+            if (r != null) return r
+            val mark = resourceReceiver.activityMark
+            val progressed = mark != lastMark
+            lastMark = mark
+            if (progressed) continue
+            // No progress this window. Still RECEIVING with a live stall
+            // watchdog → it decides; otherwise the request has timed out.
+            if (mark != markAtSend && resourceReceiver.isReceiving && resourceReceiver.hasWatchdog) continue
+            return null
+        }
+    }
+
+    /** Await [d], failing only after a whole [windowMs] passes with no
+     *  change in [activity] (and [keepWaiting] false). Null on give-up. */
+    private suspend fun <T : Any> awaitWithIdleWindow(
+        d: CompletableDeferred<T>,
+        windowMs: Long,
+        activity: () -> Long,
+        keepWaiting: () -> Boolean,
+    ): T? {
+        var last = activity()
+        while (true) {
+            val r = withTimeoutOrNull(windowMs) { d.await() }
+            if (r != null) return r
+            val now = activity()
+            if (now == last && !keepWaiting()) return null
+            last = now
         }
     }
 
@@ -506,18 +639,47 @@ class LinkSession internal constructor(
          *  only), totalBytes is the advertised transfer size. Invoked
          *  per first-time-served part and per REQ round. */
         onProgress: ((percent: Int, bytesSent: Long, totalBytes: Long) -> Unit)? = null,
+    ): Boolean = sendResourceInternal(
+        plain = plain,
+        requestId = null,
+        isResponse = false,
+        onProgress = onProgress,
+    ) { d -> withTimeoutOrNull(timeoutMs) { d.await() } }
+
+    /**
+     * Shared body of [sendResource] and the §11.1 Resource-form REQUEST.
+     * [await] decides how long to wait for the final RESOURCE_PRF (null =
+     * gave up). Alongside it runs the §10.4 advertisement watchdog, which
+     * re-sends a segment's ADV when no RESOURCE_REQ arrives and fails the
+     * transfer after [Resource.MAX_ADV_RETRIES].
+     */
+    private suspend fun sendResourceInternal(
+        plain: ByteArray,
+        requestId: ByteArray?,
+        isResponse: Boolean,
+        onProgress: ((percent: Int, bytesSent: Long, totalBytes: Long) -> Unit)?,
+        /** ADV watchdog interval; null = upstream default
+         *  `link.rtt × TRAFFIC_TIMEOUT_FACTOR + PROCESSING_GRACE`. */
+        advTimeoutMs: Long? = null,
+        await: suspend (CompletableDeferred<Boolean>) -> Boolean?,
     ): Boolean {
         check(link.state == LinkState.ACTIVE) { "Link not active (state=${link.state})" }
         check(resourcePrfDeferred == null) {
             "another Resource is already in flight on this link"
         }
 
+        // §10.2 step 6: part size from the link's negotiated MTU, and the
+        // §10.4 ADV fit from its instance mdu — never the fixed 464/431.
         val segments = Resource.buildOutbound(
-            plain   = plain,
-            link    = tokenCrypto,
-            linkKey = link.derivedKey!!,
-            linkId  = link.linkId!!,
-            crypto  = crypto,
+            plain      = plain,
+            link       = tokenCrypto,
+            linkKey    = link.derivedKey!!,
+            linkId     = link.linkId!!,
+            crypto     = crypto,
+            requestId  = requestId,
+            sdu        = Resource.sduForMtu(link.mtu),
+            isResponse = isResponse,
+            linkMdu    = Resource.linkMduForMtu(link.mtu),
         )
 
         // Arm the awaiter BEFORE the first send so a very fast PRF can't
@@ -538,14 +700,19 @@ class LinkSession internal constructor(
         var delivered = false
         try {
             advertiseSegment(0)
-            delivered = withTimeout(timeoutMs) { d.await() }
+            val result = coroutineScope {
+                val advWatchdog = launch { runAdvWatchdog(d, advTimeoutMs) }
+                try { await(d) } finally { advWatchdog.cancel() }
+            }
+            if (result == null) {
+                // §10.9: we're the initiator giving up — put a RESOURCE_ICL
+                // on the wire so the receiver abandons its half immediately
+                // instead of grinding through its own retransmit watchdog.
+                sendResourceIcl()
+                return false
+            }
+            delivered = result
             return delivered
-        } catch (_: TimeoutCancellationException) {
-            // §10.9: we're the initiator giving up — put a RESOURCE_ICL on
-            // the wire so the receiver abandons its half immediately
-            // instead of grinding through its own retransmit watchdog.
-            sendResourceIcl()
-            return false
         } finally {
             // On clean delivery report 100% so the UI snaps to the
             // final state immediately, not on whatever stale REQ
@@ -554,6 +721,7 @@ class LinkSession internal constructor(
             if (delivered) onProgress?.invoke(100, resourceTotalBytes, resourceTotalBytes)
             resourcePrfDeferred = null
             pendingResourceHash = null
+            pendingExpectedProof = null
             pendingResourceChunks = emptyMap()
             outboundSegments = emptyList()
             outboundSegmentIndex = 0
@@ -563,6 +731,45 @@ class LinkSession internal constructor(
             servedPartHexes = HashSet()
             resourceBytesServed = 0L
             resourceTotalBytes = 0L
+        }
+    }
+
+    /**
+     * §10.4 advertisement watchdog — upstream `Resource.__watchdog_job`
+     * ADVERTISED branch (`RNS/Resource.py:589-607`). After each ADV send,
+     * wait `link.rtt × TRAFFIC_TIMEOUT_FACTOR + PROCESSING_GRACE`; if no
+     * RESOURCE_REQ for the segment arrived, re-send the ADV (freshly
+     * encrypted), up to [Resource.MAX_ADV_RETRIES] times, then cancel the
+     * transfer with RESOURCE_ICL (§10.9). Each newly advertised segment
+     * (§10.11) gets a fresh retry budget.
+     */
+    private suspend fun runAdvWatchdog(d: CompletableDeferred<Boolean>, advTimeoutMs: Long?) {
+        var generation = advGeneration
+        var retriesLeft = Resource.MAX_ADV_RETRIES
+        while (!d.isCompleted) {
+            delay(advTimeoutMs ?: Resource.advRetryIntervalMs(link.rttSeconds))
+            if (d.isCompleted) return
+            if (advGeneration != generation) {
+                // A new segment was advertised meanwhile — new budget.
+                generation = advGeneration
+                retriesLeft = Resource.MAX_ADV_RETRIES
+                continue
+            }
+            if (reqSeenThisSegment) continue  // TRANSFERRING: REQs drive it now
+            if (retriesLeft <= 0) {
+                logger("RESOURCE transfer timeout after sending advertisement — cancelling")
+                sendResourceIcl()
+                d.complete(false)
+                return
+            }
+            retriesLeft--
+            val seg = outboundSegments.getOrNull(outboundSegmentIndex) ?: return
+            logger(
+                "→ RESOURCE_ADV retry (${Resource.MAX_ADV_RETRIES - retriesLeft}/" +
+                    "${Resource.MAX_ADV_RETRIES}) — no part requests received"
+            )
+            runCatching { sendAdvPacket(seg) }
+                .onFailure { logger("RESOURCE_ADV retry send failed: ${it.message}") }
         }
     }
 
@@ -588,19 +795,29 @@ class LinkSession internal constructor(
         seg.fullHashmap.forEachIndexed { i, h -> lookup[h.toHexLower()] = seg.chunks[i] }
         pendingResourceChunks = lookup
         pendingResourceHash = seg.advertisement.hash
+        pendingExpectedProof = seg.expectedProof
         outboundFullHashmap = seg.fullHashmap
+        reqSeenThisSegment = false
+        advGeneration++
 
-        val advPacket = buildPacket(
-            destType   = DEST_LINK,
-            packetType = PACKET_DATA,
-            destHash   = link.linkId!!,
-            context    = CTX_RESOURCE_ADV,
-            payload    = seg.advBodyCipher,
-        )
-        sender(advPacket)
+        sendAdvPacket(seg)
         logger(
             "→ RESOURCE_ADV segment ${idx + 1}/${outboundSegments.size}, " +
                 "${seg.chunks.size} parts, ${seg.advertisement.transferSize}B — awaiting REQ"
+        )
+    }
+
+    /** Send [seg]'s advertisement. Encrypted per send (fresh IV), so an
+     *  ADV retransmit is a distinct packet a relay won't dedup away. */
+    private suspend fun sendAdvPacket(seg: Resource.OutboundResource) {
+        sender(
+            buildPacket(
+                destType   = DEST_LINK,
+                packetType = PACKET_DATA,
+                destHash   = link.linkId!!,
+                context    = CTX_RESOURCE_ADV,
+                payload    = tokenCrypto.encryptWithDerivedKey(seg.advBodyPlain, link.derivedKey!!),
+            )
         )
     }
 
@@ -637,7 +854,11 @@ class LinkSession internal constructor(
             logger("RESOURCE_REQ body empty")
             return
         }
-        val exhausted = (plain[0].toInt() and 0xFF) == 0xFF
+        val flag = plain[0].toInt() and 0xFF
+        val exhausted = flag == Resource.HASHMAP_IS_EXHAUSTED
+        // §10.5 RNS ≥ 1.6: 0xFE = our ADV went out with an empty `m`;
+        // no last_map_hash, no parts — answer with hashmap segment 0.
+        val hashmapEmpty = flag == Resource.HASHMAP_IS_EMPTY
         var off = 1
         var lastMapHash: ByteArray? = null
         if (exhausted) {
@@ -658,6 +879,8 @@ class LinkSession internal constructor(
             logger("RESOURCE_REQ adv hash mismatch — ignoring (likely stale REQ from prior segment)")
             return
         }
+        reqSeenThisSegment = true
+        outboundActivity++
 
         val hashmapBytes = plain.copyOfRange(off, plain.size)
         if (hashmapBytes.size % 4 != 0) {
@@ -794,7 +1017,12 @@ class LinkSession internal constructor(
 
         // §10.7: an exhausted REQ also asks for the next hashmap window.
         if (exhausted && lastMapHash != null) {
-            runCatching { sendResourceHmu(lastMapHash, advHash) }
+            runCatching { sendResourceHmuAfter(lastMapHash, advHash) }
+                .onFailure { logger("RESOURCE_HMU send failed: ${it.message}") }
+        }
+        // §10.5 / §10.7: HASHMAP_IS_EMPTY asks for segment 0, no boundary check.
+        if (hashmapEmpty) {
+            runCatching { sendResourceHmuSegment(0, advHash) }
                 .onFailure { logger("RESOURCE_HMU send failed: ${it.message}") }
         }
     }
@@ -806,7 +1034,7 @@ class LinkSession internal constructor(
      * advance to the next window, and emit a RESOURCE_HMU whose body is
      *   resource_hash(32) || msgpack([segment_index, window_bytes])
      */
-    private suspend fun sendResourceHmu(lastMapHash: ByteArray, resourceHash: ByteArray) {
+    private suspend fun sendResourceHmuAfter(lastMapHash: ByteArray, resourceHash: ByteArray) {
         val full = outboundFullHashmap
         val windowLen = Resource.HASHMAP_MAX_LEN
         // last_map_hash is the receiver's last KNOWN map_hash, which lands
@@ -831,7 +1059,20 @@ class LinkSession internal constructor(
             logger("RESOURCE_HMU: no further hashmap windows")
             return
         }
-        val segmentIndex = nextStart / windowLen
+        sendResourceHmuSegment(nextStart / windowLen, resourceHash)
+    }
+
+    /** Emit RESOURCE_HMU for hashmap window [segmentIndex] (§10.7):
+     *  `resource_hash(32) || msgpack([segment_index, window_bytes])`. */
+    private suspend fun sendResourceHmuSegment(segmentIndex: Int, resourceHash: ByteArray) {
+        val full = outboundFullHashmap
+        val windowLen = Resource.HASHMAP_MAX_LEN
+        val nextStart = segmentIndex * windowLen
+        if (nextStart >= full.size) {
+            // Upstream cancels rather than emit an empty continuation.
+            logger("RESOURCE_HMU: segment $segmentIndex is past the hashmap — not sent")
+            return
+        }
         val end = (nextStart + windowLen).coerceAtMost(full.size)
         val windowBytes = ByteArray((end - nextStart) * Resource.MAPHASH_LEN)
         for (j in nextStart until end) {
@@ -1079,6 +1320,7 @@ class LinkSession internal constructor(
         link.state = LinkState.CLOSED
         pendingDataProofs.values.toList().forEach { it.complete(false) }
         pendingDataProofs.clear()
+        resourcePrfDeferred?.complete(false)
         responseDeferred?.completeExceptionally(LinkClosedException(reason))
         runCatching { onClosed?.invoke(reason) }
     }
@@ -1103,14 +1345,12 @@ class LinkSession internal constructor(
 
     /**
      * Inbound CTX_RESOURCE_PRF for an outbound Resource we sent.
-     * §10.5 payload: adv.h(32) || sha256(plain || adv.h)(32) = 64 bytes.
+     * §10.8 payload: adv.h(32) || SHA-256(plaintext || adv.h)(32) = 64 bytes.
      *
-     * Match adv.h against our cached integrity hash; only a matching PRF
-     * resolves the deferred. The second 32 bytes are NOT verified here —
-     * we don't keep the plaintext around after send, and the integrity
-     * hash match is already a 256-bit proof the receiver has the right
-     * resource. A wrong-hash PRF leaves the deferred pending so a
-     * legitimate one (if it ever arrives) can still resolve it.
+     * Both halves must match: adv.h against the in-flight segment's hash,
+     * and the full proof against the `expected_proof` precomputed at build
+     * time (§10.2 step 5). A mismatching PRF leaves the deferred pending
+     * so a legitimate one (if it ever arrives) can still resolve it.
      */
     /**
      * §10.9 RESOURCE_RCL — the receiver rejected or aborted the Resource
@@ -1182,6 +1422,17 @@ class LinkSession internal constructor(
                 (it.toInt() and 0xFF).toString(16).padStart(2, '0')
             }
             logger("RESOURCE_PRF adv hash mismatch (got $got…) — ignoring")
+            return
+        }
+        // §10.8: upstream `validate_proof` accepts only
+        // `proof_data[32:] == expected_proof` — the hash prefix alone is
+        // public (it's in our ADV), so it proves nothing about receipt.
+        // A wrong proof is ignored (not failed), as upstream does.
+        val expectedProof = pendingExpectedProof
+        if (expectedProof == null ||
+            !expectedProof.contentEquals(pkt.payload.copyOfRange(32, 64))
+        ) {
+            logger("RESOURCE_PRF proof does not match expected_proof — ignoring")
             return
         }
         val hashHex = advHash.copyOfRange(0, 4).joinToString("") {

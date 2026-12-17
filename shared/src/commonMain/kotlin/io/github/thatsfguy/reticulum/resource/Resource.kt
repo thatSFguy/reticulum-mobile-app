@@ -202,9 +202,14 @@ class Resource internal constructor(
      * in the ADV there is no HMU and this is unused. Coerced to ≥1 so the
      * `segment * segLen` arithmetic in [hashmapUpdate] never divides by 0.
      */
-    private val segLen: Int =
-        if (advertisement.partsInAd in 1 until advertisement.totalParts) advertisement.partsInAd
-        else advertisement.totalParts.coerceAtLeast(1)
+    private val segLen: Int = when {
+        advertisement.partsInAd in 1 until advertisement.totalParts -> advertisement.partsInAd
+        // Empty-`m` ADV (§10.4, RNS ≥ 1.6): no fragment to adopt the
+        // window length from, so use the fixed class-level value every
+        // conformant sender windows HMUs by (§10.4 MTU callout).
+        advertisement.partsInAd == 0 -> HASHMAP_MAX_LEN
+        else -> advertisement.totalParts.coerceAtLeast(1)
+    }
 
     init {
         val frag = advertisement.hashmap
@@ -538,6 +543,14 @@ class Resource internal constructor(
         // links, mirrors upstream RNS) — NOT a global constant. Keeps
         // the in-flight count small on lossy/slow paths (RNode TX queue
         // protection) while letting fast paths burst.
+        // §10.5 HASHMAP_IS_EMPTY (RNS ≥ 1.6): the ADV carried no map
+        // hashes at all, so nothing can be requested — ask for hashmap
+        // segment 0 instead, exactly once until an HMU answers.
+        if (hashmapHeight == 0 && advertisement.totalParts > 0) {
+            if (awaitingHmu) return null
+            awaitingHmu = true
+            return RequestBatch(emptyList(), exhausted = false, lastMapHash = null, hashmapEmpty = true)
+        }
         val effectiveBatch = minOf(maxHashes, window)
         val windowEnd = consecutiveHeight + window
         val collectLimit = minOf(hashmapHeight, windowEnd)
@@ -667,6 +680,11 @@ class Resource internal constructor(
      * watchdog may call it off the packet-handling path.
      */
     fun retransmitBatch(): RequestBatch? {
+        // Still no hashmap at all (the HASHMAP_IS_EMPTY request or its HMU
+        // was lost): re-ask for segment 0.
+        if (hashmapHeight == 0 && advertisement.totalParts > 0) {
+            return RequestBatch(emptyList(), exhausted = false, lastMapHash = null, hashmapEmpty = true)
+        }
         // Re-ask within the CURRENT (possibly shrunken) window, never
         // beyond it — same constraint as [nextRequestBatch].
         val limit = minOf(hashmapHeight, consecutiveHeight + window)
@@ -877,6 +895,14 @@ class Resource internal constructor(
         val advBodyCipher: ByteArray,
         val chunks: List<ByteArray>,
         val fullHashmap: List<ByteArray>,
+        /** Packed ADV dict before link encryption. A §10.4 ADV
+         *  retransmit re-encrypts this (fresh IV → fresh packet hash, so
+         *  a relay's dedup hashlist doesn't swallow the retry), exactly
+         *  as upstream rebuilds the advertisement packet. */
+        val advBodyPlain: ByteArray,
+        /** §10.2 step 5 `expected_proof = SHA-256(plaintext || hash)` —
+         *  what a RESOURCE_PRF must carry in bytes [32:64] (§10.8). */
+        val expectedProof: ByteArray,
     )
 
     companion object {
@@ -1082,6 +1108,59 @@ class Resource internal constructor(
          */
         const val DEFAULT_SDU = 464
 
+        /** Upstream `Reticulum.HEADER_MAXSIZE` — HEADER_2 header length
+         *  (flags + hops + transport_id(16) + dest(16) + context = 35). */
+        const val HEADER_MAXSIZE = 35
+        /** Upstream `Reticulum.HEADER_MINSIZE` — HEADER_1 header length. */
+        const val HEADER_MINSIZE = 19
+        /** Upstream `Reticulum.IFAC_MIN_SIZE`. */
+        const val IFAC_MIN_SIZE = 1
+        /** Upstream `Identity.TOKEN_OVERHEAD` (IV 16 + HMAC 32). */
+        const val TOKEN_OVERHEAD = 48
+        /** Upstream `Identity.AES256_BLOCKSIZE`. */
+        const val AES_BLOCKSIZE = 16
+
+        /**
+         * §10.2 step 6 — outbound part size for a link whose negotiated
+         * MTU (§6.6) is [mtu]: `link.mtu − HEADER_MAXSIZE − IFAC_MIN_SIZE`
+         * (`RNS/Resource.py:346-347`). 464 at the base MTU of 500, 1028
+         * on a link that settled 1064. NOT the fixed `Resource.SDU`.
+         */
+        fun sduForMtu(mtu: Int): Int = mtu - HEADER_MAXSIZE - IFAC_MIN_SIZE
+
+        /**
+         * Instance `link.mdu` for a link MTU of [mtu] — upstream
+         * `Link.update_mdu`: `⌊(mtu − IFAC_MIN − HEADER_MIN − TOKEN_OVERHEAD)
+         * / 16⌋ · 16 − 1`. 431 at MTU 500. Governs the §11.1 single-packet
+         * vs Resource REQUEST split and the §10.4 advertisement fit.
+         */
+        fun linkMduForMtu(mtu: Int): Int =
+            ((mtu - IFAC_MIN_SIZE - HEADER_MINSIZE - TOKEN_OVERHEAD) / AES_BLOCKSIZE) * AES_BLOCKSIZE - 1
+
+        /** §10.4 — advertisement retransmits before the sender cancels
+         *  (upstream `Resource.MAX_ADV_RETRIES = 4`). */
+        const val MAX_ADV_RETRIES = 4
+        /** Upstream `Resource.PROCESSING_GRACE = 1.0` s, added to the ADV
+         *  watchdog timeout. */
+        const val PROCESSING_GRACE_MS = 1_000L
+        /** Upstream `Link.TRAFFIC_TIMEOUT_FACTOR = 6` — the default
+         *  resource timeout is `link.rtt × 6`. */
+        const val TRAFFIC_TIMEOUT_FACTOR = 6
+
+        /** §10.4 / upstream `Resource.__watchdog_job` ADVERTISED branch:
+         *  wait `timeout + PROCESSING_GRACE` after each ADV send, where
+         *  `timeout = link.rtt × TRAFFIC_TIMEOUT_FACTOR`. */
+        fun advRetryIntervalMs(linkRttSeconds: Double): Long =
+            (linkRttSeconds * TRAFFIC_TIMEOUT_FACTOR * 1000.0).toLong().coerceAtLeast(0L) +
+                PROCESSING_GRACE_MS
+
+        /** §10.5 RESOURCE_REQ first-byte values. */
+        const val HASHMAP_IS_NOT_EXHAUSTED = 0x00
+        const val HASHMAP_IS_EXHAUSTED = 0xFF
+        /** RNS ≥ 1.6: the ADV carried an empty `m`; requests HMU segment 0,
+         *  no last_map_hash, no parts. */
+        const val HASHMAP_IS_EMPTY = 0xFE
+
         /**
          * Compute the 4-byte chunk identity hash that the sender's hashmap
          * stores: SHA-256(chunkPlaintext || randomHash) truncated to 4 bytes.
@@ -1124,11 +1203,23 @@ class Resource internal constructor(
             linkId: ByteArray,
             crypto: CryptoProvider,
             requestId: ByteArray? = null,
+            /** §10.2 step 6 part size — pass [sduForMtu] of the link's
+             *  negotiated MTU. Defaults to the base-MTU value (464). */
             sdu: Int = DEFAULT_SDU,
+            /** §10.4 / §11.1: with [requestId] set, true marks this the
+             *  body of a RESPONSE (`p` flag), false the body of a REQUEST
+             *  sent as a Resource (`u` flag). Ignored without a requestId. */
+            isResponse: Boolean = true,
+            /** The link's instance `mdu` ([linkMduForMtu]). An ADV whose
+             *  packed dict exceeds it is sent with an empty `m` (§10.4,
+             *  RNS ≥ 1.6) and the receiver pulls hashmap segment 0 with
+             *  HASHMAP_IS_EMPTY. */
+            linkMdu: Int = linkMduForMtu(LINK_BASE_MTU),
         ): List<OutboundResource> {
             require(plain.size.toLong() <= MAX_MULTISEGMENT_BYTES) {
                 "payload ${plain.size}B exceeds MAX_MULTISEGMENT_BYTES=$MAX_MULTISEGMENT_BYTES"
             }
+            require(sdu > 0) { "sdu must be positive, got $sdu" }
             if (requestId != null) {
                 require(requestId.size == 16) { "requestId must be 16 bytes, got ${requestId.size}" }
             }
@@ -1155,8 +1246,8 @@ class Resource internal constructor(
                 val chunks: List<ByteArray>,
                 val fullHashmap: List<ByteArray>,
                 val integrityHash: ByteArray,
+                val expectedProof: ByteArray,
                 val transferSize: Long,
-                val dataSize: Long,
             )
             val cores = segmentBodies.map { body ->
                 // §10.2 step 7: a 4-byte map_hash collision within
@@ -1181,7 +1272,7 @@ class Resource internal constructor(
                     body.copyInto(it, randomHash.size)
                 }
                 val outerCipher = link.encryptWithDerivedKey(outerPlain, linkKey)
-                // §10.2 step 3: slice into SDU-sized chunks.
+                // §10.2 step 6: slice into sdu-sized chunks.
                 val chunks = mutableListOf<ByteArray>()
                 var offset = 0
                 while (offset < outerCipher.size) {
@@ -1193,7 +1284,7 @@ class Resource internal constructor(
                 check(chunks.size <= MAX_RESOURCE_PARTS) {
                     "segment too large (${chunks.size} chunks > MAX_RESOURCE_PARTS=$MAX_RESOURCE_PARTS)"
                 }
-                // §10.2 step 4: hashmap[i] = SHA-256(chunk_i || random_hash)[:4]
+                // §10.2 step 7: hashmap[i] = SHA-256(chunk_i || random_hash)[:4]
                 val fullHashmap = chunks.map { chunkHash(it, randomHash, crypto) }
                 if (hashmapHasGuardCollision(fullHashmap)) {
                     collisionRetries++
@@ -1204,66 +1295,84 @@ class Resource internal constructor(
                     }
                     continue
                 }
-                // §10.2 step 5: integrity over the uncompressed segment body.
-                val integrityInput = ByteArray(body.size + randomHash.size).also {
-                    body.copyInto(it, 0)
-                    randomHash.copyInto(it, body.size)
-                }
+                // §10.2 step 5: hash = SHA-256(plaintext || random_hash) and
+                // expected_proof = SHA-256(plaintext || hash), both over the
+                // uncompressed segment body (we never send metadata).
+                val integrityHash = crypto.sha256(body + randomHash)
                 core = SegCore(
                     randomHash = randomHash,
                     chunks = chunks,
                     fullHashmap = fullHashmap,
-                    integrityHash = crypto.sha256(integrityInput),
+                    integrityHash = integrityHash,
+                    expectedProof = crypto.sha256(body + integrityHash),
                     transferSize = outerCipher.size.toLong(),
-                    dataSize = body.size.toLong(),
                 )
                 }
                 core
             }
             // §10.11 — `o` is the first segment's integrity hash everywhere.
             val originalHash = cores[0].integrityHash
+            // §10.4 `d` — total uncompressed size of the WHOLE resource
+            // (all segments, incl. metadata — we send none), carried
+            // unchanged on every segment's ADV (`Resource.py:1317`
+            // `self.d = resource.total_size`). Not the segment size.
+            val totalDataSize = plain.size.toLong()
+            val isReq = requestId != null && !isResponse
+            val isResp = requestId != null && isResponse
 
             return cores.mapIndexed { idx, core ->
                 // §10.4: the ADV's `m` carries only the first HASHMAP_MAX_LEN
                 // map_hashes; the rest are pulled via RESOURCE_HMU (§10.7).
-                val advWindow = core.fullHashmap.take(HASHMAP_MAX_LEN)
-                val hashmapBytes = ByteArray(advWindow.sumOf { it.size }).also {
-                    var off = 0
-                    for (h in advWindow) {
-                        h.copyInto(it, off)
-                        off += h.size
-                    }
-                }
-                // Flags: 0x01 encrypted, 0x04 split (multi-segment),
-                // 0x10 isResponse (set when this Resource answers a REQUEST).
+                var advWindow = core.fullHashmap.take(HASHMAP_MAX_LEN)
+                // Flags (§10.4): 0x01 e, 0x04 s, 0x08 u (request body),
+                // 0x10 p (response body).
                 val flags = 0x01 or
                     (if (totalSegments > 1) 0x04 else 0) or
-                    (if (requestId != null) 0x10 else 0)
+                    (if (isReq) 0x08 else 0) or
+                    (if (isResp) 0x10 else 0)
 
                 // All 11 keys on every ADV — upstream RNS Resource.py:1373
                 // unpacks `q` (and the rest) with no KeyError guard, so a
                 // missing key breaks mobile→Sideband. `q` encodes null as
                 // msgpack nil (0xC0), matching upstream's `self.q = None`.
-                val advDict = LinkedHashMap<Any?, Any?>().apply {
-                    put("f", flags)
-                    put("m", hashmapBytes)
-                    put("n", core.chunks.size)
-                    put("t", core.transferSize)
-                    put("d", core.dataSize)
-                    put("h", core.integrityHash)
-                    put("r", core.randomHash)
-                    put("o", originalHash)
-                    put("i", idx + 1)            // 1-based segment index
-                    put("l", totalSegments)
-                    put("q", requestId)
+                fun packAdv(window: List<ByteArray>): ByteArray {
+                    val hashmapBytes = ByteArray(window.sumOf { it.size }).also {
+                        var off = 0
+                        for (h in window) {
+                            h.copyInto(it, off)
+                            off += h.size
+                        }
+                    }
+                    val advDict = LinkedHashMap<Any?, Any?>().apply {
+                        put("f", flags)
+                        put("m", hashmapBytes)
+                        put("n", core.chunks.size)
+                        put("t", core.transferSize)
+                        put("d", totalDataSize)
+                        put("h", core.integrityHash)
+                        put("r", core.randomHash)
+                        put("o", originalHash)
+                        put("i", idx + 1)            // 1-based segment index
+                        put("l", totalSegments)
+                        put("q", requestId)
+                    }
+                    return MessagePack.encode(advDict)
                 }
-                val advBodyCipher =
-                    link.encryptWithDerivedKey(MessagePack.encode(advDict), linkKey)
+                var advPlain = packAdv(advWindow)
+                // §10.4 (RNS ≥ 1.6 `ResourceAdvertisement.pack`): an ADV that
+                // doesn't fit the link's mdu goes out with `m = b""`, every
+                // other key unchanged; the receiver asks for hashmap segment
+                // 0 with HASHMAP_IS_EMPTY (§10.5).
+                if (advPlain.size > linkMdu) {
+                    advWindow = emptyList()
+                    advPlain = packAdv(advWindow)
+                }
+                val advBodyCipher = link.encryptWithDerivedKey(advPlain, linkKey)
 
                 val advertisement = ResourceAdvertisement(
                     linkId        = linkId,
                     transferSize  = core.transferSize,
-                    dataSize      = core.dataSize,
+                    dataSize      = totalDataSize,
                     partsInAd     = advWindow.size,
                     totalParts    = core.chunks.size,
                     hash          = core.integrityHash,
@@ -1275,14 +1384,24 @@ class Resource internal constructor(
                     encrypted     = true,
                     compressed    = false,
                     split         = totalSegments > 1,
-                    isRequest     = false,
-                    isResponse    = requestId != null,
+                    isRequest     = isReq,
+                    isResponse    = isResp,
                     hasMetadata   = false,
                     hashmap       = advWindow,
                 )
-                OutboundResource(advertisement, advBodyCipher, core.chunks, core.fullHashmap)
+                OutboundResource(
+                    advertisement = advertisement,
+                    advBodyCipher = advBodyCipher,
+                    chunks = core.chunks,
+                    fullHashmap = core.fullHashmap,
+                    advBodyPlain = advPlain,
+                    expectedProof = core.expectedProof,
+                )
             }
         }
+
+        /** Base `Reticulum.MTU` — default for [buildOutbound]'s `linkMdu`. */
+        private const val LINK_BASE_MTU = 500
     }
 }
 
@@ -1307,6 +1426,10 @@ class RequestBatch(
     val mapHashes: List<ByteArray>,
     val exhausted: Boolean,
     val lastMapHash: ByteArray?,
+    /** §10.5 `HASHMAP_IS_EMPTY (0xFE)` — the ADV had an empty `m`; this
+     *  REQ carries no last_map_hash and no parts, and asks the sender for
+     *  hashmap segment 0. Mutually exclusive with [exhausted]. */
+    val hashmapEmpty: Boolean = false,
 )
 
 /**
@@ -1402,8 +1525,14 @@ data class ResourceAdvertisement(
             check(transferSize in 0..Resource.MAX_RESOURCE_BYTES) {
                 "resource ad transferSize=${transferSize}B exceeds MAX_RESOURCE_BYTES=${Resource.MAX_RESOURCE_BYTES}B"
             }
-            check(dataSize in 0..Resource.MAX_RESOURCE_BYTES) {
-                "resource ad dataSize=${dataSize}B exceeds MAX_RESOURCE_BYTES=${Resource.MAX_RESOURCE_BYTES}B"
+            // §10.4: `d` is the total across ALL segments of a split
+            // resource, so a multi-segment ADV is bounded by the
+            // multi-segment cap, a single-segment one by the per-segment
+            // cap. (`l` is range-checked below; read it raw here.)
+            val dataSizeCap = if (reqInt("l") > 1) Resource.MAX_MULTISEGMENT_BYTES
+                              else Resource.MAX_RESOURCE_BYTES
+            check(dataSize in 0..dataSizeCap) {
+                "resource ad dataSize=${dataSize}B exceeds cap ${dataSizeCap}B"
             }
             // §10.4 `n` is the part count for THIS segment. The hashmap `m`
             // fragment may be shorter — the rest arrives via RESOURCE_HMU
@@ -1417,16 +1546,13 @@ data class ResourceAdvertisement(
             check(partsInAd <= totalParts) {
                 "resource ad hashmap fragment ($partsInAd entries) exceeds part count ($totalParts)"
             }
-            // A resource that claims >=1 part MUST advertise at least the
-            // first hashmap entry; an empty `m` with n>0 is malformed and,
-            // pre-fix, drove hashmapHeight=0 → hashmap[hashmapHeight-1] =
-            // hashmap[-1] in nextRequestBatch/retransmitBatch (a per-link
-            // transfer DoS reachable by any peer that can open a link).
-            // Audit reference: 2026-07-28 M5. (n==0 is a zero-part resource
-            // and is fine: the underflow sites require hashmapHeight<n.)
-            check(!(partsInAd == 0 && totalParts > 0)) {
-                "resource ad has an empty hashmap fragment but claims $totalParts part(s)"
-            }
+            // An empty `m` with n>0 is legal since RNS 1.6 (§10.4): the
+            // sender's packed ADV didn't fit its link mdu, so it deferred
+            // the whole hashmap to RESOURCE_HMU. The receiver asks for
+            // segment 0 with HASHMAP_IS_EMPTY (§10.5) — see
+            // [Resource.nextRequestBatch]. (Audit 2026-07-28 M5 rejected
+            // this shape because it drove hashmap[-1]; the request
+            // builders now branch on hashmapHeight == 0 instead.)
             // §10.11 multi-segment. `i` / `l` are authoritative; cap `l` so
             // the multi-segment accumulator can't be driven unboundedly.
             val segmentIndex = reqInt("i")

@@ -118,10 +118,9 @@ class PropagationClient(
         }
         val r2Bytes = session.request(pathHash, listOf(wants, haves, transferLimitKb), roundTimeoutMs)
         if (r2Bytes == null) {
-            // Most likely a Resource that exceeded our HASHMAP_MAX_LEN
-            // cap (we don't yet implement REQ/HMU on long resources) or
-            // a genuine timeout. Either way the link layer logs the
-            // specific resource error.
+            // A genuine timeout, a stalled response Resource abandoned by
+            // the receiver's watchdog, or the link closing. The link layer
+            // logs the specific reason.
             logger("/get round 2 timed out — node may have exceeded resource limit")
             return FetchResult(tids, emptyList(), multiPacketDeferred = true)
         }

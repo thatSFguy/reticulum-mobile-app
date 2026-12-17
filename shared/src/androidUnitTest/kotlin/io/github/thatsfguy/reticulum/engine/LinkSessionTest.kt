@@ -1390,6 +1390,284 @@ class LinkSessionTest {
         context = io.github.thatsfguy.reticulum.protocol.CTX_LINKCLOSE,
         payload = TokenCrypto(TestVectors.crypto).encryptWithDerivedKey(body, link.derivedKey!!),
     )
+    // ---------------------------------------------------------------------
+    // 2026-12 spec-conformance fixes: §10.4 ADV retries, §10.5 0xFE,
+    // §10.8 full proof, §10.2 step 6 per-link sdu, §11.1 Resource-form
+    // REQUEST, §11.5 RECEIVING, §10.9 RCL on rejected ADV.
+    // ---------------------------------------------------------------------
+
+    private val tc = TokenCrypto(TestVectors.crypto)
+
+    private suspend fun linkPacket(link: Link, ctx: Int, body: ByteArray, encrypt: Boolean = true) =
+        parsePacket(buildPacket(
+            destType   = DEST_LINK,
+            packetType = PACKET_DATA,
+            destHash   = link.linkId!!,
+            context    = ctx,
+            payload    = if (encrypt) tc.encryptWithDerivedKey(body, link.derivedKey!!) else body,
+        ))!!
+
+    private fun prfPacket(link: Link, hash: ByteArray, proof: ByteArray) = parsePacket(buildPacket(
+        destType   = DEST_LINK,
+        packetType = PACKET_PROOF,
+        destHash   = link.linkId!!,
+        context    = CTX_RESOURCE_PRF,
+        payload    = hash + proof,
+    ))!!
+
+    private suspend fun decodeAdv(link: Link, raw: ByteArray): Map<*, *> =
+        MessagePack.decode(tc.decryptWithDerivedKey(parsePacket(raw)!!.payload, link.derivedKey!!)) as Map<*, *>
+
+    private fun ctxOf(raw: ByteArray) = parsePacket(raw)!!.context
+
+    @Test fun `PRF with the right hash but a wrong proof is ignored - section 10_8`() = runTest {
+        val (session, link, sent) = newActiveLinkSession()
+        val payload = ByteArray(1_500) { (it % 251).toByte() }
+        val send = async { session.sendResource(payload, timeoutMs = 30_000) }
+        testScheduler.runCurrent()
+        val h = decodeAdv(link, sent.first())["h"] as ByteArray
+
+        session.handlePacket(prfPacket(link, h, ByteArray(32) { 0x5A }))
+        testScheduler.runCurrent()
+        assertTrue(!send.isCompleted, "§10.8: proof[32:] must equal expected_proof, not just the hash prefix")
+
+        // expected_proof = SHA256(plaintext || hash), computed independently.
+        session.handlePacket(prfPacket(link, h, TestVectors.crypto.sha256(payload + h)))
+        testScheduler.runCurrent()
+        assertEquals(true, send.await())
+    }
+
+    @Test fun `ADV is retransmitted MAX_ADV_RETRIES times then the resource is cancelled - section 10_4`() = runTest {
+        val (session, link, sent) = newActiveLinkSession()
+        link.rttSeconds = 0.5   // ADV timeout = 0.5·6 + 1 = 4 s
+        val send = async { session.sendResource(ByteArray(1_500), timeoutMs = 600_000) }
+        testScheduler.runCurrent()
+        assertEquals(1, sent.size)
+        testScheduler.advanceTimeBy(3_900); testScheduler.runCurrent()
+        assertEquals(1, sent.size, "no retry before rtt·6 + PROCESSING_GRACE")
+        testScheduler.advanceTimeBy(200); testScheduler.runCurrent()
+        assertEquals(2, sent.size, "first retry after 4 s")
+        assertEquals(CTX_RESOURCE_ADV, ctxOf(sent[1]))
+        assertTrue(!parsePacket(sent[0])!!.payload.contentEquals(parsePacket(sent[1])!!.payload),
+            "a retry is freshly encrypted, so relays don't dedup it away")
+        assertContentEquals(decodeAdv(link, sent[0])["h"] as ByteArray, decodeAdv(link, sent[1])["h"] as ByteArray)
+
+        assertEquals(false, send.await(), "no REQ after all retries → cancelled")
+        val advs = sent.count { ctxOf(it) == CTX_RESOURCE_ADV }
+        assertEquals(1 + Resource.MAX_ADV_RETRIES, advs)
+        assertEquals(CTX_RESOURCE_ICL, ctxOf(sent.last()), "§10.9: initiator cancel puts ICL on the wire")
+        assertEquals(1, sent.count { ctxOf(it) == CTX_RESOURCE_ICL })
+    }
+
+    @Test fun `a RESOURCE_REQ stops ADV retransmits`() = runTest {
+        val (session, link, sent) = newActiveLinkSession()
+        val send = async { session.sendResource(ByteArray(1_500), timeoutMs = 600_000) }
+        testScheduler.runCurrent()
+        val h = decodeAdv(link, sent.first())["h"] as ByteArray
+        // Part-less REQ (flag 0x00, hash, no map hashes) still means "accepted".
+        session.handlePacket(linkPacket(link, CTX_RESOURCE_REQ, byteArrayOf(0) + h))
+        testScheduler.advanceTimeBy(60_000); testScheduler.runCurrent()
+        assertEquals(1, sent.count { ctxOf(it) == CTX_RESOURCE_ADV }, "no ADV retry once a REQ arrived")
+        send.cancel()
+    }
+
+    @Test fun `HASHMAP_IS_EMPTY REQ is answered with HMU segment 0 - section 10_5`() = runTest {
+        val (session, link, sent) = newActiveLinkSession()
+        val payload = ByteArray(60_000) { (it % 251).toByte() }
+        val send = async { session.sendResource(payload, timeoutMs = 600_000) }
+        testScheduler.runCurrent()
+        val adv = decodeAdv(link, sent.first())
+        val h = adv["h"] as ByteArray
+        val m = adv["m"] as ByteArray
+        // 0xFE || resource_hash — no last_map_hash, no parts.
+        val before = sent.size
+        session.handlePacket(linkPacket(link, CTX_RESOURCE_REQ, byteArrayOf(0xFE.toByte()) + h))
+        testScheduler.runCurrent()
+        val emitted = sent.drop(before)
+        assertEquals(1, emitted.size, "only the HMU — a 0xFE REQ requests no parts")
+        val hmu = parsePacket(emitted.single())!!
+        assertEquals(io.github.thatsfguy.reticulum.protocol.CTX_RESOURCE_HMU, hmu.context)
+        val body = tc.decryptWithDerivedKey(hmu.payload, link.derivedKey!!)
+        assertContentEquals(h, body.copyOfRange(0, 32))
+        val pair = MessagePack.decode(body.copyOfRange(32, body.size)) as List<*>
+        assertEquals(0, (pair[0] as Number).toInt(), "segment 0")
+        assertContentEquals(m, pair[1] as ByteArray, "segment 0 is the first HASHMAP_MAX_LEN map hashes")
+        send.cancel()
+    }
+
+    @Test fun `sendResource sizes parts from the link MTU - section 10_2 step 6`() = runTest {
+        val (session, link, sent) = newActiveLinkSession()
+        link.mtu = 1064
+        val payload = ByteArray(5_000) { (it % 251).toByte() }
+        val send = async { session.sendResource(payload, timeoutMs = 600_000) }
+        testScheduler.runCurrent()
+        val adv = decodeAdv(link, sent.first())
+        val h = adv["h"] as ByteArray
+        val before = sent.size
+        session.handlePacket(linkPacket(link, CTX_RESOURCE_REQ, byteArrayOf(0) + h + (adv["m"] as ByteArray)))
+        testScheduler.runCurrent()
+        val parts = sent.drop(before).map { parsePacket(it)!!.payload }
+        assertEquals((adv["n"] as Number).toInt(), parts.size)
+        assertTrue(parts.dropLast(1).all { it.size == 1028 }, "sdu = 1064 − 35 − 1 = 1028")
+        send.cancel()
+    }
+
+    @Test fun `request larger than link mdu is sent as a Resource with u flag and q = SHA-256 of packed request`() = runTest {
+        val (session, link, sent) = newActiveLinkSession()
+        val pathHash = ByteArray(16) { (it + 3).toByte() }
+        // Propagation /get round 2 shape: 20 wanted ids → well over 431 B.
+        val wants = List(20) { i -> ByteArray(32) { (i + it).toByte() } }
+        val req = async { session.request(pathHash, listOf(wants, emptyList<ByteArray>(), 1000), timeoutMs = 30_000) }
+        testScheduler.runCurrent()
+
+        assertEquals(1, sent.size)
+        assertEquals(CTX_RESOURCE_ADV, ctxOf(sent[0]), "§11.1: > link.mdu → Resource, not one REQUEST packet")
+        assertTrue(sent.none { ctxOf(it) == CTX_REQUEST })
+        val adv = decodeAdv(link, sent[0])
+        val flags = (adv["f"] as Number).toInt()
+        assertEquals(0x08, flags and 0x18, "§10.4: u set, p clear on a request body")
+        val q = adv["q"] as ByteArray
+        val h = adv["h"] as ByteArray
+
+        // Pull every part, reassemble with the plain receiver, and check q
+        // against SHA-256 of the reassembled packed request (§11.1).
+        val before = sent.size
+        session.handlePacket(linkPacket(link, CTX_RESOURCE_REQ, byteArrayOf(0) + h + (adv["m"] as ByteArray)))
+        testScheduler.runCurrent()
+        val parsedAdv = ResourceAdvertisement.parse(
+            tc.decryptWithDerivedKey(parsePacket(sent[0])!!.payload, link.derivedKey!!), link.linkId!!,
+        )
+        val r = Resource(parsedAdv, tc, link.derivedKey!!)
+        for (raw in sent.drop(before)) assertTrue(r.receivePart(parsePacket(raw)!!.payload, TestVectors.crypto))
+        val packed = r.assemble(TestVectors.crypto)
+        assertContentEquals(TestVectors.crypto.sha256(packed).copyOfRange(0, 16), q)
+        val env = MessagePack.decode(packed) as List<*>
+        assertContentEquals(pathHash, env[1] as ByteArray)
+        assertEquals(3, (env[2] as List<*>).size, "data encoded once, as a list")
+
+        // Proof → request delivered; RESPONSE keyed on q resolves it.
+        session.handlePacket(prfPacket(link, h, TestVectors.crypto.sha256(packed + h)))
+        testScheduler.runCurrent()
+        session.handlePacket(linkPacket(link, CTX_RESPONSE,
+            MessagePack.encode(listOf<Any?>(q, "ok".encodeToByteArray()))))
+        testScheduler.runCurrent()
+        assertEquals("ok", req.await()?.decodeToString())
+    }
+
+    @Test fun `request that fits link mdu stays a single REQUEST packet`() = runTest {
+        val (session, _, sent) = newActiveLinkSession()
+        val req = async { session.request(ByteArray(16), ByteArray(300), timeoutMs = 1_000) }
+        testScheduler.runCurrent()
+        assertEquals(CTX_REQUEST, ctxOf(sent.single()))
+        req.await()
+    }
+
+    @Test fun `response timeout stops once a response Resource is arriving - section 11_5`() = runTest {
+        val (session, link, sent) = newActiveLinkSession()
+        val req = async { session.request(ByteArray(16) { 1 }, null, timeoutMs = 1_000) }
+        testScheduler.runCurrent()
+        val rid = expectedRequestIdOf(sent.first(), link)
+        val body = ByteArray(2_500) { (it % 251).toByte() }
+        val out = Resource.buildOutbound(
+            plain = MessagePack.encode(listOf<Any?>(rid, body)),
+            link = tc, linkKey = link.derivedKey!!, linkId = link.linkId!!, crypto = TestVectors.crypto,
+            requestId = rid, isResponse = true,
+        ).single()
+        assertTrue(out.chunks.size >= 4)
+        testScheduler.advanceTimeBy(800)
+        session.handlePacket(linkPacket(link, CTX_RESOURCE_ADV, out.advBodyCipher, encrypt = false))
+        // Drip parts slower than the 1 s request timeout overall, but
+        // with progress inside every window.
+        for (chunk in out.chunks) {
+            testScheduler.advanceTimeBy(700)
+            assertTrue(!req.isCompleted, "must not time out while parts keep arriving")
+            session.handlePacket(linkPacket(link, CTX_RESOURCE, chunk, encrypt = false))
+        }
+        testScheduler.runCurrent()
+        assertContentEquals(body, req.await(), "response delivered well past timeoutMs")
+    }
+
+    @Test fun `stalled response Resource is bounded by the receiver stall watchdog not the request timeout`() = runTest {
+        val (session, link, sent) = newActiveLinkSession()
+        session.startKeepalive(backgroundScope)   // attaches the inbound-resource watchdog scope
+        val req = async { session.request(ByteArray(16) { 2 }, null, timeoutMs = 1_000) }
+        testScheduler.runCurrent()
+        val rid = expectedRequestIdOf(sent.first(), link)
+        val out = Resource.buildOutbound(
+            plain = MessagePack.encode(listOf<Any?>(rid, ByteArray(3_000))),
+            link = tc, linkKey = link.derivedKey!!, linkId = link.linkId!!, crypto = TestVectors.crypto,
+            requestId = rid, isResponse = true,
+        ).single()
+        session.handlePacket(linkPacket(link, CTX_RESOURCE_ADV, out.advBodyCipher, encrypt = false))
+        // No parts ever arrive. Well past the 1 s request timeout the
+        // receive is still governed by the stall watchdog (§11.5 RECEIVING)…
+        testScheduler.advanceTimeBy(10_000); testScheduler.runCurrent()
+        assertTrue(!req.isCompleted, "RECEIVING: the request timeout no longer applies")
+        // …which eventually abandons it and releases the caller.
+        testScheduler.advanceTimeBy(20 * 60_000L); testScheduler.runCurrent()
+        assertTrue(req.isCompleted, "the stall watchdog bounds the wait")
+        assertTrue(sent.any { parsePacket(it)!!.context == CTX_RESOURCE_RCL }, "abandon sends RCL (§10.9)")
+        session.dispose()
+    }
+
+    @Test fun `response wait still times out when nothing arrives`() = runTest {
+        val (session, _, _) = newActiveLinkSession()
+        val req = async { session.request(ByteArray(16) { 1 }, null, timeoutMs = 1_000) }
+        testScheduler.advanceTimeBy(1_100); testScheduler.runCurrent()
+        assertTrue(req.isCompleted)
+        assertNull(req.await())
+    }
+
+    @Test fun `rejected ADV is answered with RESOURCE_RCL carrying its hash - section 10_9`() = runTest {
+        val (session, link, sent) = newActiveLinkSession()
+        val h = ByteArray(32) { (it * 3).toByte() }
+        // transferSize over our cap → parse rejects.
+        val advBody = MessagePack.encode(mapOf<Any?, Any?>(
+            "t" to 100L * 1024 * 1024, "d" to 1024L, "n" to 8, "h" to h,
+            "r" to ByteArray(4), "o" to h, "i" to 1, "l" to 1, "f" to 0x01, "q" to null,
+            "m" to ByteArray(8 * 4),
+        ))
+        session.handlePacket(linkPacket(link, CTX_RESOURCE_ADV, advBody))
+        testScheduler.runCurrent()
+        val rcl = parsePacket(sent.single())!!
+        assertEquals(CTX_RESOURCE_RCL, rcl.context)
+        assertContentEquals(h, tc.decryptWithDerivedKey(rcl.payload, link.derivedKey!!))
+    }
+
+    @Test fun `empty-m ADV makes the receiver send a 0xFE REQ with no last hash and no parts`() = runTest {
+        val (session, link, sent) = newActiveLinkSession()
+        val out = Resource.buildOutbound(
+            plain = ByteArray(40_000) { (it % 251).toByte() },
+            link = tc, linkKey = link.derivedKey!!, linkId = link.linkId!!, crypto = TestVectors.crypto,
+            linkMdu = 200,   // force the §10.4 empty-m fallback
+        ).single()
+        session.handlePacket(linkPacket(link, CTX_RESOURCE_ADV, out.advBodyCipher, encrypt = false))
+        testScheduler.runCurrent()
+        val req = parsePacket(sent.single())!!
+        assertEquals(CTX_RESOURCE_REQ, req.context)
+        val body = tc.decryptWithDerivedKey(req.payload, link.derivedKey!!)
+        assertEquals(1 + 32, body.size, "flag + resource_hash only")
+        assertEquals(0xFE, body[0].toInt() and 0xFF)
+        assertContentEquals(out.advertisement.hash, body.copyOfRange(1, 33))
+    }
+
+    @Test fun `ADV retransmit for the resource in progress does not restart it`() = runTest {
+        val (session, link, sent) = newActiveLinkSession()
+        val out = Resource.buildOutbound(
+            plain = ByteArray(3_000) { (it % 251).toByte() },
+            link = tc, linkKey = link.derivedKey!!, linkId = link.linkId!!, crypto = TestVectors.crypto,
+        ).single()
+        session.handlePacket(linkPacket(link, CTX_RESOURCE_ADV, out.advBodyPlain))
+        testScheduler.runCurrent()
+        val reqs = sent.size
+        testScheduler.advanceTimeBy(2_000)
+        session.handlePacket(linkPacket(link, CTX_RESOURCE_ADV, out.advBodyPlain))
+        testScheduler.runCurrent()
+        assertEquals(reqs, sent.size, "duplicate ADV ignored, no fresh REQ burst")
+        for (c in out.chunks) session.handlePacket(linkPacket(link, CTX_RESOURCE, c, encrypt = false))
+        testScheduler.runCurrent()
+        assertTrue(sent.any { parsePacket(it)!!.context == CTX_RESOURCE_PRF }, "transfer still completes")
+    }
 
     private fun expectedRequestIdOf(sentPacket: ByteArray, @Suppress("UNUSED_PARAMETER") link: Link): ByteArray {
         val parsed = parsePacket(sentPacket)!!

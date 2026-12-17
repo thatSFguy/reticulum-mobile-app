@@ -312,4 +312,111 @@ class ResourceSenderTest {
         assertNotNull(qBytes, "q must be present and ByteArray-typed when requestId provided")
         assertContentEquals(requestId, qBytes, "q must echo the supplied requestId byte-for-byte")
     }
+
+    // ---- 2026-12 spec-conformance fixes (§10.2 / §10.4 / §10.8) -------
+
+    private fun advDict(o: Resource.OutboundResource): Map<*, *> =
+        io.github.thatsfguy.reticulum.codec.MessagePack.decode(
+            kotlinx.coroutines.runBlocking { tokenCrypto.decryptWithDerivedKey(o.advBodyCipher, linkKey) },
+        ) as Map<*, *>
+
+    @Test fun `sdu and link mdu follow the spec formulas for a link MTU`() {
+        // §10.2 step 6: sdu = link.mtu − HEADER_MAXSIZE(35) − IFAC_MIN_SIZE(1);
+        // values quoted by the spec: 464 at MTU 500, 1028 at MTU 1064.
+        assertEquals(464, Resource.sduForMtu(500))
+        assertEquals(1028, Resource.sduForMtu(1064))
+        // §10.4 MTU callout: link.mdu = 431 at the base MTU.
+        assertEquals(431, Resource.linkMduForMtu(500))
+        // Upstream Link.update_mdu: ⌊(1064−1−19−48)/16⌋·16 − 1.
+        assertEquals((996 / 16) * 16 - 1, Resource.linkMduForMtu(1064))
+    }
+
+    @Test fun `buildOutbound slices parts at the sdu it is given - negotiated MTU 1064`() = runTest {
+        val payload = ByteArray(5_000) { (it % 251).toByte() }
+        val o = Resource.buildOutbound(
+            plain = payload, link = tokenCrypto, linkKey = linkKey, linkId = linkId, crypto = crypto,
+            sdu = Resource.sduForMtu(1064),
+        ).single()
+        assertTrue(o.chunks.dropLast(1).all { it.size == 1028 }, "every full part is exactly sdu=1028")
+        assertTrue(o.chunks.last().size in 1..1028)
+        // §10.2: total_parts = ⌈size / sdu⌉ — what an upstream receiver
+        // computes from `t` with its own (same-MTU) sdu.
+        val t = o.advertisement.transferSize
+        assertEquals(((t + 1027) / 1028).toInt(), o.chunks.size)
+    }
+
+    @Test fun `expectedProof is SHA-256 of plaintext concat resource hash`() = runTest {
+        // §10.2 step 5 / §10.8: expected_proof = SHA256(plaintext || hash),
+        // computed here independently from the ADV's `h`.
+        val payload = ByteArray(3_000) { (it * 7 % 251).toByte() }
+        val o = Resource.buildOutbound(
+            plain = payload, link = tokenCrypto, linkKey = linkKey, linkId = linkId, crypto = crypto,
+        ).single()
+        val h = advDict(o)["h"] as ByteArray
+        assertContentEquals(crypto.sha256(payload + h), o.expectedProof)
+        // h itself is SHA256(plaintext || r).
+        assertContentEquals(crypto.sha256(payload + (advDict(o)["r"] as ByteArray)), h)
+    }
+
+    @Test fun `multi-segment ADV d carries the whole resource size on every segment`() = runTest {
+        // §10.4: `d` is the total across ALL segments (Resource.py:1317
+        // `self.d = resource.total_size`), identical on every segment's ADV.
+        val payload = ByteArray(Resource.MAX_EFFICIENT_SIZE + 5_000) { (it % 251).toByte() }
+        val segments = Resource.buildOutbound(
+            plain = payload, link = tokenCrypto, linkKey = linkKey, linkId = linkId, crypto = crypto,
+        )
+        assertEquals(2, segments.size)
+        for (seg in segments) {
+            assertEquals(payload.size.toLong(), (advDict(seg)["d"] as Number).toLong())
+            assertEquals(payload.size.toLong(), seg.advertisement.dataSize)
+        }
+        // And our own receiver accepts that `d` on a split ADV.
+        ResourceAdvertisement.parse(
+            tokenCrypto.decryptWithDerivedKey(segments[1].advBodyCipher, linkKey), linkId,
+        )
+    }
+
+    @Test fun `request-body resource sets the u flag and a response sets p`() = runTest {
+        // §10.4 flags: bit 3 u = is_request, bit 4 p = is_response; e = bit 0.
+        val rid = ByteArray(16) { (it + 1).toByte() }
+        val req = Resource.buildOutbound(
+            plain = ByteArray(800), link = tokenCrypto, linkKey = linkKey, linkId = linkId, crypto = crypto,
+            requestId = rid, isResponse = false,
+        ).single()
+        assertEquals(0x01 or 0x08, (advDict(req)["f"] as Number).toInt())
+        val resp = Resource.buildOutbound(
+            plain = ByteArray(800), link = tokenCrypto, linkKey = linkKey, linkId = linkId, crypto = crypto,
+            requestId = rid, isResponse = true,
+        ).single()
+        assertEquals(0x01 or 0x10, (advDict(resp)["f"] as Number).toInt())
+        val plain = Resource.buildOutbound(
+            plain = ByteArray(800), link = tokenCrypto, linkKey = linkKey, linkId = linkId, crypto = crypto,
+        ).single()
+        assertEquals(0x01, (advDict(plain)["f"] as Number).toInt(), "no request id → neither u nor p")
+    }
+
+    @Test fun `a full 74-hash ADV with q fits the base link mdu`() = runTest {
+        // HASHMAP_MAX_LEN = ⌊(431 − 134)/4⌋ is sized so a full window plus
+        // every other key (q included) fits link.mdu at MTU 500.
+        val o = Resource.buildOutbound(
+            plain = ByteArray(80_000), link = tokenCrypto, linkKey = linkKey, linkId = linkId, crypto = crypto,
+            requestId = ByteArray(16) { 9 },
+        ).single()
+        assertTrue(o.advBodyPlain.size <= 431, "packed ADV ${o.advBodyPlain.size}B must fit mdu 431")
+        assertEquals(Resource.HASHMAP_MAX_LEN, (advDict(o)["m"] as ByteArray).size / 4)
+    }
+
+    @Test fun `ADV that exceeds the link mdu is sent with an empty m and n unchanged`() = runTest {
+        // §10.4 (RNS ≥ 1.6 ResourceAdvertisement.pack): too big for the
+        // link's mdu → `m = b""`, every other key unchanged.
+        val o = Resource.buildOutbound(
+            plain = ByteArray(80_000), link = tokenCrypto, linkKey = linkKey, linkId = linkId, crypto = crypto,
+            linkMdu = 200,
+        ).single()
+        val dict = advDict(o)
+        assertEquals(0, (dict["m"] as ByteArray).size)
+        assertEquals(o.chunks.size, (dict["n"] as Number).toInt())
+        assertEquals(0, o.advertisement.partsInAd)
+        assertEquals(o.chunks.size, o.fullHashmap.size, "the sender still holds the full hashmap")
+    }
 }

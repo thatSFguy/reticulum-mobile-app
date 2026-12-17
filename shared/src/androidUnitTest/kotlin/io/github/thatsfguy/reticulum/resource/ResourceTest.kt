@@ -394,22 +394,71 @@ class ResourceTest {
         }
     }
 
-    @Test fun `ResourceAdvertisement parse rejects an empty hashmap when n greater than 0`() = runTest {
-        // Audit 2026-07-28 M5: an empty `m` with n>0 used to pass parse
-        // (0 <= n) and produce hashmapHeight=0, so nextRequestBatch /
-        // retransmitBatch indexed hashmap[hashmapHeight-1] = hashmap[-1] —
-        // a per-link transfer DoS reachable by any peer able to open a link.
+    @Test fun `ResourceAdvertisement parse accepts an empty hashmap when n greater than 0 - RNS 1_6 deferred hashmap`() = runTest {
+        // §10.4 (RNS ≥ 1.6): an ADV whose packed dict exceeds the sender's
+        // link mdu is resent with `m = b""`, `n` unchanged. It must parse;
+        // audit 2026-07-28 M5's hashmap[-1] underflow is closed by the
+        // request builders branching on an empty hashmap instead.
         val advBody = MessagePack.encode(mapOf<Any?, Any?>(
             "t" to 1024L, "d" to 1024L, "n" to 4,
             "h" to ByteArray(32), "r" to ByteArray(4), "o" to ByteArray(32),
-            "i" to 1, "l" to 1, "f" to 0x01,
-            "m" to ByteArray(0), // empty hashmap, but n=4
+            "i" to 1, "l" to 1, "f" to 0x01, "q" to null,
+            "m" to ByteArray(0),
         ))
-        assertFailsWith<IllegalStateException>(
-            "an empty hashmap fragment with n>0 must be rejected",
-        ) {
-            ResourceAdvertisement.parse(advBody, linkId)
+        val adv = ResourceAdvertisement.parse(advBody, linkId)
+        assertEquals(4, adv.totalParts)
+        assertEquals(0, adv.partsInAd)
+    }
+
+    @Test fun `empty-hashmap ADV - first request is HASHMAP_IS_EMPTY with no parts`() = runTest {
+        val payload = ByteArray(2_000) { (it % 251).toByte() }
+        val build = senderSideBuildLarge(payload, advFragmentLen = 0)
+        val res = Resource(build.adv, tokenCrypto, linkKey)
+
+        val first = res.nextRequestBatch()
+        assertNotNull(first)
+        assertTrue(first.hashmapEmpty, "§10.5: no map hash known → HASHMAP_IS_EMPTY")
+        assertFalse(first.exhausted, "0xFE is not the 0xFF exhausted form")
+        assertNull(first.lastMapHash, "§10.5: a 0xFE request has no last_map_hash")
+        assertTrue(first.mapHashes.isEmpty(), "§10.5: a 0xFE request requests no parts")
+        assertNull(res.nextRequestBatch(), "exactly one 0xFE request until an HMU answers")
+        // Watchdog retransmit re-asks for segment 0 while still empty.
+        assertTrue(res.retransmitBatch()!!.hashmapEmpty)
+        assertEquals(0xFE, Resource.HASHMAP_IS_EMPTY)
+    }
+
+    @Test fun `empty-hashmap ADV - large resource completes via HMU segment 0 then exhausted pulls`() = runTest {
+        // n > HASHMAP_MAX_LEN with empty `m`: segment 0 arrives by HMU,
+        // later windows by the normal exhausted (0xFF) pull, every window
+        // HASHMAP_MAX_LEN long (§10.4 fixed value, not adopted from `m`).
+        val payload = ByteArray(50_000) { (it * 11 % 251).toByte() }
+        val build = senderSideBuildLarge(payload, advFragmentLen = 0)
+        val win = Resource.HASHMAP_MAX_LEN
+        assertTrue(build.chunks.size > win, "test setup: need n > HASHMAP_MAX_LEN")
+        val res = Resource(build.adv, tokenCrypto, linkKey)
+        assertTrue(res.nextRequestBatch()!!.hashmapEmpty)
+
+        fun window(seg: Int): ByteArray = build.fullHashmap
+            .subList(seg * win, ((seg + 1) * win).coerceAtMost(build.fullHashmap.size))
+            .fold(ByteArray(0)) { acc, h -> acc + h }
+
+        res.hashmapUpdate(0, window(0))
+        var seg = 1
+        val byHash = build.chunks.associateBy { c ->
+            runBlocking { Resource.chunkHash(c, build.adv.randomHash, crypto) }.toList()
         }
+        var guard = 0
+        while (!res.isComplete && guard++ < 10_000) {
+            val batch = res.nextRequestBatch() ?: break
+            assertFalse(batch.hashmapEmpty, "no further 0xFE once segment 0 is known")
+            if (batch.exhausted) {
+                res.hashmapUpdate(seg, window(seg)); seg++
+            } else {
+                for (h in batch.mapHashes) res.receivePart(byHash.getValue(h.toList()), crypto)
+            }
+        }
+        assertTrue(res.isComplete)
+        assertContentEquals(payload, res.assemble(crypto))
     }
 
     @Test fun `ResourceAdvertisement parse rejects an absurd part count`() = runTest {
