@@ -2249,14 +2249,14 @@ class ReticulumEngine(
         // has nothing to forward against and the LINKREQ never reaches the
         // responder. Reproduced 2026-05-03 against tools/test_nomadnet_node.py
         // via local transport node — LRPROOF never came back.
-        val useHeader2Lr = dest.hopCount > 1 && dest.nextHop != null
+        val useHeader2Lr = dest.hopCount > 1 && nextHopFor(dest) != null
         val linkReqPacket = buildPacket(
             headerType = if (useHeader2Lr) HEADER_2 else HEADER_1,
             transportType = if (useHeader2Lr) TRANSPORT_TRANSPORT else TRANSPORT_BROADCAST,
             destType = DEST_SINGLE,
             packetType = PACKET_LINKREQ,
             destHash = dest.destHash,
-            transportId = if (useHeader2Lr) dest.nextHop else null,
+            transportId = if (useHeader2Lr) nextHopFor(dest) else null,
             payload = requestData,
         )
         // The link_id is computed from the LINKREQUEST as it was packed,
@@ -2275,7 +2275,7 @@ class ReticulumEngine(
         )
         if (useHeader2Lr) {
             _events.tryEmit(EngineEvent.Log(
-                "[$linkIdHex] LINKREQ → using HEADER_2 (hops=${dest.hopCount}, transport_id=${dest.nextHop?.toHex()})"
+                "[$linkIdHex] LINKREQ → using HEADER_2 (hops=${dest.hopCount}, transport_id=${nextHopFor(dest)?.toHex()})"
             ))
         }
         sessionsLock.withLock { activeSessions[linkIdHex] = session }
@@ -2471,14 +2471,14 @@ class ReticulumEngine(
             linkCost = linkCostFor(dest),
             dispatcher = computeDispatcher,
         )
-        val useHeader2Lr = dest.hopCount > 1 && dest.nextHop != null
+        val useHeader2Lr = dest.hopCount > 1 && nextHopFor(dest) != null
         val linkReqPacket = buildPacket(
             headerType = if (useHeader2Lr) HEADER_2 else HEADER_1,
             transportType = if (useHeader2Lr) TRANSPORT_TRANSPORT else TRANSPORT_BROADCAST,
             destType = DEST_SINGLE,
             packetType = PACKET_LINKREQ,
             destHash = dest.destHash,
-            transportId = if (useHeader2Lr) dest.nextHop else null,
+            transportId = if (useHeader2Lr) nextHopFor(dest) else null,
             payload = requestData,
         )
         val parsed = parsePacket(linkReqPacket) ?: error("self-parse failed")
@@ -2802,14 +2802,14 @@ class ReticulumEngine(
             dispatcher = computeDispatcher,
         )
         // §2.3 LINKREQ conversion — see fetchNomadPage for the full why.
-        val useHeader2Lr = dest.hopCount > 1 && dest.nextHop != null
+        val useHeader2Lr = dest.hopCount > 1 && nextHopFor(dest) != null
         val linkReqPacket = buildPacket(
             headerType = if (useHeader2Lr) HEADER_2 else HEADER_1,
             transportType = if (useHeader2Lr) TRANSPORT_TRANSPORT else TRANSPORT_BROADCAST,
             destType = DEST_SINGLE,
             packetType = PACKET_LINKREQ,
             destHash = dest.destHash,
-            transportId = if (useHeader2Lr) dest.nextHop else null,
+            transportId = if (useHeader2Lr) nextHopFor(dest) else null,
             payload = requestData,
         )
         val parsed = parsePacket(linkReqPacket) ?: error("self-parse failed")
@@ -2825,7 +2825,7 @@ class ReticulumEngine(
         )
         if (useHeader2Lr) {
             _events.tryEmit(EngineEvent.Log(
-                "[prop $linkIdHex] LINKREQ → using HEADER_2 (hops=${dest.hopCount}, transport_id=${dest.nextHop?.toHex()})"
+                "[prop $linkIdHex] LINKREQ → using HEADER_2 (hops=${dest.hopCount}, transport_id=${nextHopFor(dest)?.toHex()})"
             ))
         }
         sessionsLock.withLock { activeSessions[linkIdHex] = session }
@@ -3480,7 +3480,28 @@ class ReticulumEngine(
     private fun forgetRoutesLearnedBeforeHubMove(kind: TransportKind) {
         seenAnnounceHashes.clear()
         bestPathSeenMs.clear()
-        _events.tryEmit(EngineEvent.Log("$kind moved to another hub: accepting fresh routes"))
+        routesMovedAtMs[kind] = nowMs()
+        _events.tryEmit(EngineEvent.Log("$kind moved to another hub: accepting fresh routes, forgetting old next hops"))
+    }
+
+    /** When each transport kind last moved to a different hub or RNode. */
+    private val routesMovedAtMs = mutableMapOf<TransportKind, Long>()
+
+    /**
+     * The stored next hop for [d], or null when it was learned through a
+     * hub or RNode we have since moved away from. A relay evicts path
+     * entries whose interface is gone (SPEC §7, path table); addressing a
+     * packet to that old router would only get it dropped. A route heard
+     * after the move (announce or path reply, both refresh `lastSeen`)
+     * counts again. The kind is taken from [destAffinity] when known; a
+     * destination with no affinity this session is judged by the most
+     * recent move of any kind.
+     */
+    private fun nextHopFor(d: io.github.thatsfguy.reticulum.store.StoredDestination): ByteArray? {
+        val nh = d.nextHop ?: return null
+        val kind = destAffinity[d.hash]?.kind
+        val movedAt = if (kind != null) routesMovedAtMs[kind] else routesMovedAtMs.values.maxOrNull()
+        return if (movedAt != null && d.lastSeen < movedAt) null else nh
     }
 
     /** Detach a specific transport kind. When [kind] is null, detach
@@ -4516,10 +4537,10 @@ class ReticulumEngine(
         // packet hash the proof is matched on, stays the same — HEADER_2's
         // transport_id is outside the hashable part (SPEC §2.3 / §6.5.3).
         fun buildOpportunistic(route: io.github.thatsfguy.reticulum.store.StoredDestination): ByteArray {
-            val useHeader2 = route.hopCount > 1 && route.nextHop != null
+            val useHeader2 = route.hopCount > 1 && nextHopFor(route) != null
             if (useHeader2) {
                 _events.tryEmit(EngineEvent.Log(
-                    "  → using HEADER_2 (hops=${route.hopCount}, transport_id=${route.nextHop?.toHex()})"
+                    "  → using HEADER_2 (hops=${route.hopCount}, transport_id=${nextHopFor(route)?.toHex()})"
                 ))
             }
             return buildPacket(
@@ -4528,7 +4549,7 @@ class ReticulumEngine(
                 destType = DEST_SINGLE,
                 packetType = PACKET_DATA,
                 destHash = route.destHash,
-                transportId = if (useHeader2) route.nextHop else null,
+                transportId = if (useHeader2) nextHopFor(route) else null,
                 context = CTX_NONE,
                 payload = token,
             )
@@ -5102,14 +5123,14 @@ class ReticulumEngine(
             linkCost           = linkCostFor(dest),
             dispatcher         = computeDispatcher,
         )
-        val useHeader2Lr = dest.hopCount > 1 && dest.nextHop != null
+        val useHeader2Lr = dest.hopCount > 1 && nextHopFor(dest) != null
         val linkReqPacket = buildPacket(
             headerType    = if (useHeader2Lr) HEADER_2 else HEADER_1,
             transportType = if (useHeader2Lr) TRANSPORT_TRANSPORT else TRANSPORT_BROADCAST,
             destType      = DEST_SINGLE,
             packetType    = io.github.thatsfguy.reticulum.protocol.PACKET_LINKREQ,
             destHash      = dest.destHash,
-            transportId   = if (useHeader2Lr) dest.nextHop else null,
+            transportId   = if (useHeader2Lr) nextHopFor(dest) else null,
             payload       = requestData,
         )
         val parsed = parsePacket(linkReqPacket) ?: error("self-parse of LINKREQUEST failed")
@@ -6799,14 +6820,14 @@ class ReticulumEngine(
             dispatcher = computeDispatcher,
         )
         // §2.3 LINKREQ conversion — see fetchNomadPage for the full why.
-        val useHeader2Lr = dest.hopCount > 1 && dest.nextHop != null
+        val useHeader2Lr = dest.hopCount > 1 && nextHopFor(dest) != null
         val linkReqPacket = buildPacket(
             headerType = if (useHeader2Lr) HEADER_2 else HEADER_1,
             transportType = if (useHeader2Lr) TRANSPORT_TRANSPORT else TRANSPORT_BROADCAST,
             destType = DEST_SINGLE,
             packetType = PACKET_LINKREQ,
             destHash = dest.destHash,
-            transportId = if (useHeader2Lr) dest.nextHop else null,
+            transportId = if (useHeader2Lr) nextHopFor(dest) else null,
             payload = requestData,
         )
         val parsed = parsePacket(linkReqPacket) ?: error("self-parse failed")

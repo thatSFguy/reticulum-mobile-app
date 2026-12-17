@@ -25,9 +25,10 @@ interface Transport {
      *  collector internally and replay through this flow. */
     val incoming: Flow<IncomingPacket>
 
-    /** Which remote hub this transport is attached to, or null when that
-     *  isn't meaningful (BLE, USB). A change tells the engine that routes
-     *  learned so far ran through a hub we have left. A transport that
+    /** Which hub or RNode this transport is attached to: host:port for
+     *  TCP, the Bluetooth address or USB vendor:product for an RNode.
+     *  Null only when unknown. A change tells the engine that routes
+     *  learned so far ran through a node we have left. A transport that
      *  wraps another must forward its inner transport's value. */
     val endpoint: String? get() = null
 

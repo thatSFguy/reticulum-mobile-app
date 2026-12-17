@@ -56,6 +56,7 @@ class BleTransport(
 
     private val _state = MutableStateFlow(TransportState.Disconnected)
     override val state: StateFlow<TransportState> = _state
+    override val endpoint: String get() = "ble:${device.address}"
 
     private val _incoming = MutableSharedFlow<IncomingPacket>(replay = 0, extraBufferCapacity = 64)
     override val incoming: Flow<IncomingPacket> = _incoming.asSharedFlow()

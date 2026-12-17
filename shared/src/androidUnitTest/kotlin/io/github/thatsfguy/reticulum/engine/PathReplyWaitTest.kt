@@ -376,6 +376,44 @@ class PathReplyWaitTest {
         assertContentEquals(staleHop, routeAfterReattach(NO_HUB, NO_HUB))
     }
 
+    /** Learn a route through [firstNode], switch the BLE RNode to
+     *  [secondNode], then fetch with no path reply arriving: returns the
+     *  transport_id the link request was addressed to (null = HEADER_1). */
+    private suspend fun TestScope.linkRequestAfterRNodeSwitch(firstNode: String, secondNode: String): ByteArray? {
+        val f = Fixture(this, newIdentity(), clockFollowsScheduler = true)
+        val first = RecordingTransport(firstNode)
+        f.engine.attach(first, ReticulumEngine.TransportKind.Ble)
+        val (hash, relayed) = f.announce(f.peer, hops = 3, nextHop = staleHop)
+        first.inject(relayed)
+        testScheduler.runCurrent()
+        assertContentEquals(staleHop, f.destRepo.get(hash)!!.nextHop)
+        testScheduler.advanceTimeBy(60_000L)
+
+        val second = RecordingTransport(secondNode)
+        f.engine.attach(second, ReticulumEngine.TransportKind.Ble)
+        testScheduler.runCurrent()
+        testScheduler.advanceTimeBy(1_000L)
+
+        async { f.engine.fetchNomadPage(hash, proofTimeoutMs = 60_000L, responseTimeoutMs = 60_000L) }
+        testScheduler.advanceTimeBy(PATH_SETTLE_RF_MS + 1_000L)
+        testScheduler.runCurrent()
+        val lr = second.sent.mapNotNull { parsePacket(it) }.single { it.packetType == PACKET_LINKREQ }
+
+        second.disconnect()
+        f.engine.detach()
+        coroutineContext.cancelChildren()
+        testScheduler.advanceUntilIdle()
+        return lr.transportId
+    }
+
+    @Test fun `switching to another RNode forgets next hops learned through the old one`() = runTest {
+        assertEquals(null, linkRequestAfterRNodeSwitch("ble:AA:AA:AA:AA:AA:AA", "ble:BB:BB:BB:BB:BB:BB"))
+    }
+
+    @Test fun `reconnecting the same RNode keeps its next hops`() = runTest {
+        assertContentEquals(staleHop, linkRequestAfterRNodeSwitch("ble:AA:AA:AA:AA:AA:AA", "ble:aa:aa:aa:aa:aa:aa"))
+    }
+
     @Test fun `RF keeps the longer cap`() {
         assertEquals(PATH_SETTLE_RF_MS, pathReplyWaitMsFor(anyRfAttached = true))
         assertEquals(PATH_REPLY_WAIT_TCP_MS, pathReplyWaitMsFor(anyRfAttached = false))

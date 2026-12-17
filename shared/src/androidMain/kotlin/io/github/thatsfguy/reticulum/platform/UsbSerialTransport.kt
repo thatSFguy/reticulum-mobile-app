@@ -54,6 +54,8 @@ class UsbSerialTransport(
 
     private val _state = MutableStateFlow(TransportState.Disconnected)
     override val state: StateFlow<TransportState> = _state
+    /** vendor:product, not deviceName: the bus path changes on every replug. */
+    override val endpoint: String get() = "usb:${device.vendorId}:${device.productId}"
 
     private val _incoming = MutableSharedFlow<IncomingPacket>(replay = 0, extraBufferCapacity = 64)
     override val incoming: Flow<IncomingPacket> = _incoming.asSharedFlow()
