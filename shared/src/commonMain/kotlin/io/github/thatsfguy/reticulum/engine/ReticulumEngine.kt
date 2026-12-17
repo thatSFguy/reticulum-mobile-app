@@ -4939,9 +4939,19 @@ class ReticulumEngine(
                 lxmfLinks[dest.hash] = LxmfLink(session, session.link.linkId!!.toHex())
             }
 
+            // SPEC §10.1 / `LXMF/LXMessage.py:432-439`: a DIRECT message goes
+            // as one link packet only while its body fits `RNS.Link.MDU`
+            // (the class constant, 431 B at the base MTU; equivalent to
+            // content_size <= LINK_PACKET_MAX_CONTENT). Longer text goes
+            // as a Resource too — it used to go as one oversized DATA
+            // packet that no LoRa hop can carry.
+            val asResource = hasAttachment || linkBody.size >
+                io.github.thatsfguy.reticulum.resource.Resource.linkMduForMtu(
+                    io.github.thatsfguy.reticulum.link.LINK_DEFAULT_MTU)
             val sendDesc = when {
                 imageBytes != null -> "Resource (image ${imageBytes.size}B)"
                 fileAttachment != null -> "Resource (file ${fileAttachment.bytes.size}B)"
+                asResource -> "Resource (text ${linkBody.size}B)"
                 else -> "DATA"
             }
             _events.tryEmit(EngineEvent.Log(
@@ -4971,7 +4981,7 @@ class ReticulumEngine(
             }
 
             val delivered = runCatching {
-                if (hasAttachment) {
+                if (asResource) {
                     session.sendResource(linkBody, resourceTimeout) { percent, bytesSent, totalBytes ->
                         // UX: surface chunk-by-chunk delivery progress.
                         // ViewModel keys this by msgId and renders
