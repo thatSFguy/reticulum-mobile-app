@@ -50,7 +50,7 @@ class AnnounceReplayDedupTest {
         displayNameProvider = { "Test" },
     )
 
-    @Test fun `announce frame over MTU is dropped before validation (SPEC 4_5)`() = runTest {
+    @Test fun `announce frame over MTU or HEADER_1 headroom is dropped before validation (SPEC 4_5)`() = runTest {
         // RNS >= 1.5.2 Transport.preprocess_inbound drops an ANNOUNCE whose
         // raw frame exceeds Reticulum.MTU (500). No ratchet: the frame is
         // header(19) + body(148) + app_data, so 333 B of app_data is exactly
@@ -61,29 +61,37 @@ class AnnounceReplayDedupTest {
         val transport = ReplayInjectTransport()
         engine.attach(transport, ReticulumEngine.TransportKind.Tcp)
 
-        suspend fun frame(appDataLen: Int): Pair<String, ByteArray> {
+        suspend fun frame(appDataLen: Int, header2: Boolean = false): Pair<String, ByteArray> {
             val sender = Identity(crypto).also { it.generate() }
             val (destHash, payload, _) = buildAnnounce(
                 identity = sender, crypto = crypto, ratchetPub = null,
                 appData = ByteArray(appDataLen) { 0x41 }, nowSeconds = 1_700_000_000L,
             )
             return destHash.toHex() to buildPacket(
-                headerType = HEADER_1, destType = DEST_SINGLE, packetType = PACKET_ANNOUNCE,
+                headerType = if (header2) 1 else HEADER_1,
+                transportType = if (header2) 1 else 0,
+                transportId = if (header2) ByteArray(16) { 0x22 } else null,
+                destType = DEST_SINGLE, packetType = PACKET_ANNOUNCE,
                 destHash = destHash, payload = payload,
             )
         }
 
-        val (atMtuHex, atMtu) = frame(333)
-        assertEquals(500, atMtu.size)
-        transport.inject(IncomingPacket(atMtu, null))
-        testScheduler.runCurrent()
-        kotlin.test.assertNotNull(destRepo.get(atMtuHex), "a 500-byte announce is within MTU and stored")
+        suspend fun assertKept(len: Int, appDataLen: Int, header2: Boolean, kept: Boolean) {
+            val (hex, pkt) = frame(appDataLen, header2)
+            assertEquals(len, pkt.size)
+            transport.inject(IncomingPacket(pkt, null))
+            testScheduler.runCurrent()
+            val label = "${if (header2) "HEADER_2" else "HEADER_1"} $len B"
+            if (kept) kotlin.test.assertNotNull(destRepo.get(hex), "$label must be stored")
+            else kotlin.test.assertNull(destRepo.get(hex), "$label must be dropped")
+        }
 
-        val (overHex, over) = frame(334)
-        assertEquals(501, over.size)
-        transport.inject(IncomingPacket(over, null))
-        testScheduler.runCurrent()
-        kotlin.test.assertNull(destRepo.get(overHex), "a 501-byte announce exceeds MTU and is dropped")
+        // RNS 1.6: a HEADER_1 announce must leave 16 B for the transport_id
+        // a relay inserts, so 484 is its ceiling; HEADER_2 may reach 500.
+        assertKept(484, 317, header2 = false, kept = true)
+        assertKept(485, 318, header2 = false, kept = false)
+        assertKept(500, 317, header2 = true, kept = true)
+        assertKept(501, 318, header2 = true, kept = false)
 
         coroutineContext.cancelChildren()
     }

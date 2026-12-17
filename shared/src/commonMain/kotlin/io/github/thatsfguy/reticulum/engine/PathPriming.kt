@@ -72,7 +72,10 @@ suspend fun primePath(
 }
 
 const val KEY_WAIT_POLL_MS: Long = 250L
-const val KEY_WAIT_REREQUEST_MS: Long = 15_000L
+/** SPEC §7.1 / §15.2: upstream rate-limits path requests for one
+ *  destination to one per `PATH_REQUEST_MI = 20 s`; asking faster is
+ *  dropped as a storm. Within the 30 s wait this still allows two. */
+const val KEY_WAIT_REREQUEST_MS: Long = 20_000L
 const val KEY_WAIT_TIMEOUT_MS: Long = 30_000L
 
 /**

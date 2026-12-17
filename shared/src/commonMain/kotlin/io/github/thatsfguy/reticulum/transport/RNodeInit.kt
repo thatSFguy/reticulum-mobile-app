@@ -15,7 +15,7 @@ internal fun uint32BE(v: Long): ByteArray = byteArrayOf(
  * The ordered KISS command sequence to bring an RNode's radio up,
  * aligned with RNS `RNodeInterface.initRadio()` (issue #18):
  *
- *   detect → freq → bw → txpower → sf → cr → radio_on
+ *   detect → radio_off → freq → bw → txpower → sf → cr → radio_on
  *
  * Returned as `(command, payload)` pairs so the sequence can be
  * unit-tested without a live GATT / RFCOMM connection — the part that
@@ -37,6 +37,10 @@ internal fun uint32BE(v: Long): ByteArray = byteArrayOf(
  */
 fun rnodeRadioInitCommands(config: RadioConfig): List<Pair<Int, ByteArray>> = listOf(
     CMD_DETECT      to byteArrayOf(DETECT_REQ.toByte()),
+    // SPEC §8.4.2: config is accepted reliably only while the radio is
+    // OFF. On a reconnect the RNode may still be up from the last
+    // session, so switch it off before writing parameters.
+    CMD_RADIO_STATE to byteArrayOf(0x00),
     CMD_FREQUENCY   to uint32BE(config.frequencyHz),
     CMD_BANDWIDTH   to uint32BE(config.bandwidthHz),
     CMD_TXPOWER     to byteArrayOf(config.txPowerDbm.toByte()),

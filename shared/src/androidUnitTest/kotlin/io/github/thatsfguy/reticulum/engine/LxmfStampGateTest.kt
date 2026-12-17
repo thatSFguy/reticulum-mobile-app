@@ -85,6 +85,23 @@ class LxmfStampGateTest {
         rig.drain(this)
     }
 
+    @Test fun `announce app_data is the 4-element LXMF 1_3 form`() = runTest {
+        // SPEC §4.3: a sender MUST emit [name, ceil(cost)|nil, [SF_COMPRESSION], cost|nil].
+        val none = newRig(stampCost = 0, enforce = false)
+        val noneBytes = none.announcedAppData()
+        assertEquals(0x94, noneBytes[0].toInt() and 0xFF, "fixarray of 4")
+        val decodedNone = io.github.thatsfguy.reticulum.codec.MessagePack.decode(noneBytes) as List<*>
+        assertNull(decodedNone[1]); assertEquals(listOf(0L), (decodedNone[2] as List<*>).map { (it as Number).toLong() })
+        assertNull(decodedNone[3], "no cost: [1] and [3] both nil")
+        none.drain(this)
+
+        val twelve = newRig(stampCost = 12, enforce = false)
+        val decoded = io.github.thatsfguy.reticulum.codec.MessagePack.decode(twelve.announcedAppData()) as List<*>
+        assertEquals(12L, (decoded[1] as Number).toLong())
+        assertEquals(12.0, decoded[3] as Double, "[3] is the exact cost as float64")
+        twelve.drain(this)
+    }
+
     @Test fun `cost above MAX_ADVERTISED_COST is clamped, not announced verbatim`() = runTest {
         val rig = newRig(stampCost = 99, enforce = true)
         assertEquals(

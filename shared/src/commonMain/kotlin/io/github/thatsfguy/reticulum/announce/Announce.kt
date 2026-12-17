@@ -409,12 +409,16 @@ fun extractStampCost(appData: ByteArray): Int? {
     val decoded = runCatching { MessagePack.decode(appData) }.getOrNull() ?: return null
     val list = decoded as? List<*> ?: return null
     if (list.size < 2) return null
-    val raw = list[1] as? Number ?: return null
-    val cost = raw.toInt()
+    // SPEC §4.3 "Reading the cost": prefer a numeric [3] (the exact,
+    // possibly fractional cost, LXMF 1.3+), else [1] as int OR float —
+    // upstream plans to move the fractional value into [1]. Our stamp
+    // generator works in whole bits, so round UP: a stamp that clears
+    // ceil(c) also clears c. Truncating (8.5 -> 8) would fall short.
+    val raw = (list.getOrNull(3) as? Number) ?: (list[1] as? Number) ?: return null
+    val cost = kotlin.math.ceil(raw.toDouble()).toInt()
     // Upstream treats < 1 / null as "no requirement". Since LXMF 1.3 the
     // valid range is 1 <= c < STAMP_COST_CAP (100), and upstream refuses to
-    // generate above it (SPEC §5.7.4). Element [1] is the cost rounded UP,
-    // so stamping at it always meets the exact fractional cost in [3].
+    // generate above it (SPEC §5.7.4).
     return if (cost in 1 until io.github.thatsfguy.reticulum.crypto.Stamps.STAMP_COST_CAP) cost else null
 }
 

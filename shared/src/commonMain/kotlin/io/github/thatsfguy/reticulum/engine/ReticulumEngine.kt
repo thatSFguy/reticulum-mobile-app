@@ -2990,7 +2990,7 @@ class ReticulumEngine(
                         content = msg.content,
                         verified = !isUnverified,
                     ))
-                    if (isUnverified && pathRequestsSent.add(sourceHashHex)) {
+                    if (isUnverified && pathRequestsSent.addBounded(sourceHashHex)) {
                         runCatching { requestPath(msg.sourceHash) }
                     }
                     stored++
@@ -3153,11 +3153,11 @@ class ReticulumEngine(
         val current = destAffinity[destHashHex]
         val newEntry = AffinityEntry(kind, hops, now)
         when {
-            current == null -> destAffinity[destHashHex] = newEntry
-            current.kind == kind -> destAffinity[destHashHex] = newEntry
-            transports[current.kind] == null -> destAffinity[destHashHex] = newEntry
-            now - current.lastSeenMs > AFFINITY_STALE_MS -> destAffinity[destHashHex] = newEntry
-            hops < current.hops -> destAffinity[destHashHex] = newEntry
+            current == null -> destAffinity.putBounded(destHashHex, newEntry)
+            current.kind == kind -> destAffinity.putBounded(destHashHex, newEntry)
+            transports[current.kind] == null -> destAffinity.putBounded(destHashHex, newEntry)
+            now - current.lastSeenMs > AFFINITY_STALE_MS -> destAffinity.putBounded(destHashHex, newEntry)
+            hops < current.hops -> destAffinity.putBounded(destHashHex, newEntry)
             // Equal/more hops on a different kind → keep current (sticky)
         }
     }
@@ -3198,14 +3198,14 @@ class ReticulumEngine(
     ): MergedPath {
         val now = nowMs()
         if (existingHopCount == null) {
-            bestPathSeenMs[destHashHex] = now
+            bestPathSeenMs.putBounded(destHashHex, now)
             return MergedPath(newHopCount, newNextHop)
         }
         val pathLastSeen = bestPathSeenMs[destHashHex] ?: 0L
         val isStale = (now - pathLastSeen) > PATH_STALE_MS
         return when {
             isStale -> {
-                bestPathSeenMs[destHashHex] = now
+                bestPathSeenMs.putBounded(destHashHex, now)
                 MergedPath(newHopCount, newNextHop)
             }
             newHopCount < existingHopCount -> {
@@ -3213,7 +3213,7 @@ class ReticulumEngine(
                 // shorter direct path makes any cached relay record
                 // obsolete; preserving it would mean we keep routing
                 // through a relay we no longer need.
-                bestPathSeenMs[destHashHex] = now
+                bestPathSeenMs.putBounded(destHashHex, now)
                 MergedPath(newHopCount, newNextHop)
             }
             newHopCount == existingHopCount -> {
@@ -3222,7 +3222,7 @@ class ReticulumEngine(
                 // transportId) — we don't have evidence the relay went
                 // away, just evidence we heard the dest again on the
                 // same path.
-                bestPathSeenMs[destHashHex] = now
+                bestPathSeenMs.putBounded(destHashHex, now)
                 MergedPath(newHopCount, newNextHop ?: existingNextHop)
             }
             else -> {
@@ -3364,7 +3364,7 @@ class ReticulumEngine(
         lastSeenMs: Long? = null,
     ) {
         if (kind == null) destAffinity.remove(destHashHex)
-        else destAffinity[destHashHex] = AffinityEntry(kind, hops, lastSeenMs ?: nowMs())
+        else destAffinity.putBounded(destHashHex, AffinityEntry(kind, hops, lastSeenMs ?: nowMs()))
     }
     internal fun forTest_getDestAffinity(destHashHex: String): TransportKind? =
         destAffinity[destHashHex]?.kind
@@ -3382,7 +3382,7 @@ class ReticulumEngine(
         destHashHex, existingHopCount, existingNextHop, newHopCount, newNextHop,
     )
     internal fun forTest_setBestPathSeenMs(destHashHex: String, ms: Long) {
-        bestPathSeenMs[destHashHex] = ms
+        bestPathSeenMs.putBounded(destHashHex, ms)
     }
 
     /** Test seam: drive the affinity-routing decision in isolation
@@ -3390,6 +3390,10 @@ class ReticulumEngine(
      *  (which generates uncompleted-coroutine noise under
      *  StandardTestDispatcher). Exercises [sendToDestination]
      *  directly. */
+    /** Test seam: run one raw inbound packet through the normal router. */
+    internal suspend fun forTest_handleIncoming(rawPacket: ByteArray, kind: TransportKind) =
+        handleIncoming(rawPacket, null, kind)
+
     internal suspend fun forTest_sendToDestination(destHashHex: String, packet: ByteArray) {
         sendToDestination(destHashHex, packet)
     }
@@ -3636,16 +3640,7 @@ class ReticulumEngine(
             identity = id,
             crypto = crypto,
             appName = "lxmf.delivery",
-            // app_data = msgpack([display_name_bytes, stamp_cost])
-            // per SPEC §4.3 / §5.7.4. stamp_cost 0 is upstream's "no
-            // requirement" sentinel (`stamp_cost_from_app_data` treats
-            // 0 and nil alike); a non-zero value tells senders how many
-            // leading zero bits of PoW we require before we'll accept
-            // their message. Read fresh on every announce so a settings
-            // change propagates on the next one.
-            appData = io.github.thatsfguy.reticulum.codec.MessagePack.encode(
-                listOf(name.encodeToByteArray(), advertisedStampCost())
-            ),
+            appData = lxmfDeliveryAppData(name, advertisedStampCost()),
             ratchetPub = id.ratchetPubKey,
             nowSeconds = nowMs() / 1000L,
             stampTrailer = stampTrailer,
@@ -5600,7 +5595,7 @@ class ReticulumEngine(
             verified = !isUnverified,
         ))
 
-        if (isUnverified && pathRequestsSent.add(senderDestHashHex)) {
+        if (isUnverified && pathRequestsSent.addBounded(senderDestHashHex)) {
             runCatching { requestPath(msg.sourceHash) }
                 .onSuccess { _events.tryEmit(EngineEvent.Log("path? for unverified link sender $senderDestHashHex")) }
                 .onFailure { _events.tryEmit(EngineEvent.Log("path? failed for $senderDestHashHex: ${it.message}")) }
@@ -5722,6 +5717,22 @@ class ReticulumEngine(
      * rejected: the setting is local and a silently-capped cost is
      * strictly better than an announce nobody can satisfy.
      */
+    /**
+     * SPEC §4.3 `lxmf.delivery` app_data, the 4-element LXMF 1.3 form
+     * a sender MUST emit: `[display_name, ceil(cost) or nil,
+     * [SF_COMPRESSION], cost as float64 or nil]`. Cost 0 means no
+     * requirement, so [1] and [3] are both nil. We advertise
+     * SF_COMPRESSION because inbound bz2 Resources are decompressed.
+     * Read fresh on every announce so a settings change goes out on the
+     * next one.
+     */
+    internal fun lxmfDeliveryAppData(name: String, stampCost: Int): ByteArray {
+        val cost = stampCost.takeIf { it > 0 }
+        return io.github.thatsfguy.reticulum.codec.MessagePack.encode(
+            listOf(name.encodeToByteArray(), cost, listOf(io.github.thatsfguy.reticulum.lxmf.SF_COMPRESSION), cost?.toDouble())
+        )
+    }
+
     private fun advertisedStampCost(): Int {
         val raw = runCatching { stampCostProvider() }.getOrDefault(0)
         return raw.coerceIn(0, io.github.thatsfguy.reticulum.lxmf.LxmfStamp.MAX_ADVERTISED_COST)
@@ -5958,6 +5969,18 @@ class ReticulumEngine(
             _events.tryEmit(EngineEvent.Log("announce dropped: ${pkt.raw.size} B frame exceeds MTU $MTU"))
             return
         }
+        // SPEC §4.5 (RNS 1.6): a HEADER_1 announce must leave 16 bytes for
+        // the transport_id a relay inserts, and every announce must carry
+        // at least public_key || name_hash || random_hash (84 B). Both are
+        // refused upstream before validation.
+        if (pkt.headerType == HEADER_1 && pkt.raw.size > MTU - 16) {
+            _events.tryEmit(EngineEvent.Log("announce dropped: ${pkt.raw.size} B HEADER_1 frame leaves no transport_id headroom"))
+            return
+        }
+        if (pkt.payload.size < 84) {
+            _events.tryEmit(EngineEvent.Log("announce dropped: ${pkt.payload.size} B payload is too short"))
+            return
+        }
         // Drop announces that came back to us — typically our own
         // packet looped via a relay (RNode in repeater mode, or an
         // upstream rnsd retransmitting). Ingesting these would
@@ -6068,7 +6091,11 @@ class ReticulumEngine(
             publicKey = parsed.publicKey,
             destHash = pkt.destHash,
             nameHash = parsed.nameHash,
-            ratchetPub = parsed.ratchet,
+            // SPEC §4.5 step 6.2: known_ratchets is written only when the
+            // announce carries one (context_flag == 1). An announce
+            // without a ratchet must not erase the one we hold, or we fall
+            // back to the long-term key and lose forward secrecy.
+            ratchetPub = parsed.ratchet ?: existing?.ratchetPub,
             displayName = io.github.thatsfguy.reticulum.announce.resolveDisplayName(
                 extracted = extractedName,
                 existing = existing?.displayName,
@@ -6445,7 +6472,7 @@ class ReticulumEngine(
         // identity so the next message verifies, and so the announce
         // also drives the retroactive re-verify path on this message.
         // Dedup per session — one path request per unknown sender.
-        if (isUnverified && pathRequestsSent.add(sourceHashHex)) {
+        if (isUnverified && pathRequestsSent.addBounded(sourceHashHex)) {
             runCatching { requestPath(msg.sourceHash) }
                 .onSuccess { _events.tryEmit(EngineEvent.Log("path? for unverified sender $sourceHashHex")) }
                 .onFailure { _events.tryEmit(EngineEvent.Log("path? failed for $sourceHashHex: ${it.message}")) }
@@ -7223,4 +7250,21 @@ private fun String.hexBytesOrThrow(label: String, expectedLen: Int): ByteArray {
     require(length == expectedLen * 2) { "$label must be $expectedLen bytes (${expectedLen * 2} hex chars), got $length" }
     val s = lowercase()
     return ByteArray(expectedLen) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+}
+
+/** SPEC §16: per-destination in-memory state must be bounded. Above the
+ *  2500-row destinations table so a live entry is never the one evicted
+ *  in normal use; a write moves its key to the newest end. */
+internal const val MAX_TRACKED_DESTINATIONS = 4096
+
+internal fun <K, V> MutableMap<K, V>.putBounded(key: K, value: V) {
+    remove(key)
+    put(key, value)
+    while (size > MAX_TRACKED_DESTINATIONS) remove(keys.first())
+}
+
+internal fun <T> MutableSet<T>.addBounded(element: T): Boolean {
+    val added = add(element)
+    while (size > MAX_TRACKED_DESTINATIONS) remove(first())
+    return added
 }

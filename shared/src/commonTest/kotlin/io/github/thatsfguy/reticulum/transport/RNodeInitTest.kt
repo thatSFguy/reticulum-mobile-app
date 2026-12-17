@@ -44,6 +44,7 @@ class RNodeInitTest {
         assertEquals(
             listOf(
                 CMD_DETECT,      // detect first — RNS gates radio config on this
+                CMD_RADIO_STATE, // radio off before config (§8.4.2)
                 CMD_FREQUENCY,
                 CMD_BANDWIDTH,
                 CMD_TXPOWER,     // tx power BEFORE sf/cr (RNS order)
@@ -85,9 +86,16 @@ class RNodeInitTest {
     }
 
     @Test
-    fun sequenceIsExactlySevenCommands() {
+    fun sequenceIsExactlyEightCommands() {
         // A stray extra/missing command (e.g. accidentally dropping
         // CMD_DETECT again) should fail loudly.
-        assertEquals(7, rnodeRadioInitCommands(cfg).size)
+        assertEquals(8, rnodeRadioInitCommands(cfg).size)
+    }
+
+    @Test
+    fun radioIsSwitchedOffBeforeConfigAndOnLast() {
+        val cmds = rnodeRadioInitCommands(cfg)
+        assertEquals(CMD_RADIO_STATE to 0x00, cmds[1].first to cmds[1].second.single().toInt())
+        assertEquals(CMD_RADIO_STATE to 0x01, cmds.last().first to cmds.last().second.single().toInt())
     }
 }

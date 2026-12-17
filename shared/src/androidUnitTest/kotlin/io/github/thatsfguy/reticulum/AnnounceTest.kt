@@ -198,6 +198,20 @@ class AnnounceTest {
         assertEquals(12, extractStampCost(appData))
     }
 
+    @Test fun `extractStampCost prefers the fractional element 3 and rounds up`() {
+        // SPEC §4.3: [1] = ceil(cost), [3] = exact cost. 8.5 must stamp at 9.
+        val appData = io.github.thatsfguy.reticulum.codec.MessagePack.encode(
+            listOf("x".encodeToByteArray(), 9, listOf(0), 8.5))
+        assertEquals(9, extractStampCost(appData))
+    }
+
+    @Test fun `extractStampCost accepts a float in element 1 and rounds up`() {
+        // Upstream's planned form: the fractional cost moves into [1].
+        val appData = io.github.thatsfguy.reticulum.codec.MessagePack.encode(
+            listOf("x".encodeToByteArray(), 8.5))
+        assertEquals(9, extractStampCost(appData), "truncating to 8 would fall short of 8.5")
+    }
+
     @Test fun `extractStampCost returns null when no stamp cost is set`() {
         // stamp_cost = nil → no stamp required.
         val appData = MessagePack.encode(listOf<Any?>("Alice".encodeToByteArray(), null))

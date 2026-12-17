@@ -7,6 +7,10 @@ import io.github.thatsfguy.reticulum.crypto.Identity
 import io.github.thatsfguy.reticulum.protocol.SIGLENGTH
 import io.github.thatsfguy.reticulum.protocol.TRUNCATED_HASHLENGTH
 
+/** SPEC §4.3 / §5.9 supported-functionality flag: compressed bodies
+ *  (`LXMF/LXMF.py:143`). The only flag defined. */
+const val SF_COMPRESSION = 0x00
+
 /**
  * LXMF message pack/unpack. Port of reference/js-reference/lxmf.js.
  *
