@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
@@ -169,7 +170,11 @@ class BleTransport(
 
     private suspend fun connectAndDiscover() {
         // GATT auto-disconnect/reconnect is the caller's responsibility; we use auto=false.
-        val g = device.connectGatt(context, false, callback)
+        // TRANSPORT_LE, never the AUTO default: with a dual-mode device that
+        // is also bonded over Classic (a Pi RNode, for one), AUTO can run
+        // GATT over BR/EDR. Discovery still works there, but MTU exchange
+        // is LE-only, so the connect then stalled in requestMtu.
+        val g = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
         gatt = g
 
         // Wait for ServicesDiscovered (which we trigger from STATE_CONNECTED).
@@ -181,15 +186,23 @@ class BleTransport(
         }
     }
 
+    /** Ask for [target] and wait up to [MTU_TIMEOUT_MS] for the answer.
+     *  A stack that accepts the request but never calls onMtuChanged (GATT
+     *  over Classic, or a peer that ignores the exchange) must not stall
+     *  the connect: carry on at the MTU we already have (23 by default).
+     *  A late answer still updates [negotiatedMtu] for later writes. */
     private suspend fun requestMtu(target: Int): Int =
-        suspendCancellableCoroutine { cont ->
-            mtuContinuation = cont
-            val ok = gatt?.requestMtu(target) ?: false
-            if (!ok) {
-                mtuContinuation = null
-                cont.resume(negotiatedMtu)
+        withTimeoutOrNull(MTU_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                mtuContinuation = cont
+                cont.invokeOnCancellation { mtuContinuation = null }
+                val ok = gatt?.requestMtu(target) ?: false
+                if (!ok) {
+                    mtuContinuation = null
+                    cont.resume(negotiatedMtu)
+                }
             }
-        }
+        } ?: negotiatedMtu
 
     private fun findNusCharacteristics() {
         val service = gatt?.getService(NUS_SERVICE_UUID)
@@ -309,6 +322,9 @@ class BleTransport(
     }
 
     companion object {
+        /** How long [requestMtu] waits for onMtuChanged before going on
+         *  at the current MTU. An LE peer answers in well under a second. */
+        const val MTU_TIMEOUT_MS = 5_000L
         val NUS_SERVICE_UUID: UUID = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
         val NUS_TX_UUID:      UUID = UUID.fromString("6e400002-b5a3-f393-e0a9-e50e24dcca9e")
         val NUS_RX_UUID:      UUID = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")
