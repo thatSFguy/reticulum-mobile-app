@@ -61,7 +61,7 @@ object NodeDiscovery {
         )
     }
 
-    private fun merge(
+    internal fun merge(
         ble: List<DiscoveredDevice>,
         bonded: List<BondedDevice>,
         bondedAddrs: Set<String>,
@@ -95,12 +95,12 @@ object NodeDiscovery {
             )
         }
 
-        // Connectable-now (live BLE signal) first by RSSI desc; then
-        // bonded-only entries alphabetically. Mirrors the per-source sorts.
-        return out.sortedWith(
-            compareByDescending<DiscoveredNode> { it.rssi != null }
-                .thenByDescending { it.rssi ?: Int.MIN_VALUE }
-                .thenBy { it.name?.lowercase() ?: "zz_${it.address}" }
-        )
+        // A stable order, so a row never moves under the user's finger:
+        // devices heard over BLE first, in the order they were first
+        // heard (BleScanner keeps that order), then bonded-only entries
+        // alphabetically. Never sort by RSSI: it changes with every
+        // advertisement, and the row already shows it.
+        val (live, bondedOnly) = out.partition { it.rssi != null }
+        return live + bondedOnly.sortedBy { it.name?.lowercase() ?: "zz_${it.address}" }
     }
 }

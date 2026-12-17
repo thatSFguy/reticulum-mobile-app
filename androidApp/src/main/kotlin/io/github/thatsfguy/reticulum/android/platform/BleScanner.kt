@@ -45,7 +45,11 @@ object BleScanner {
             return@callbackFlow
         }
 
-        val seen = mutableMapOf<String, DiscoveredDevice>()
+        // Insertion-ordered: a device keeps the slot of its first
+        // advertisement while its RSSI updates in place. Re-sorting by
+        // RSSI on every advertisement made the picker reshuffle several
+        // times a second, since RSSI wobbles by a few dB per packet.
+        val seen = LinkedHashMap<String, DiscoveredDevice>()
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val dev = result.device ?: return
@@ -58,7 +62,7 @@ object BleScanner {
                     address = dev.address,
                     rssi = result.rssi,
                 )
-                trySend(seen.values.sortedByDescending { it.rssi })
+                trySend(seen.values.toList())
             }
 
             override fun onBatchScanResults(results: MutableList<ScanResult>) {
