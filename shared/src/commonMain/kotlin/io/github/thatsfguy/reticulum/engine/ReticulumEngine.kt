@@ -3630,8 +3630,8 @@ class ReticulumEngine(
         // SPEC §4.7: RNS 1.6.2 drops an unstamped announce at every hop.
         // Link cost: what LXMF 1.3.2 announces on lxmf.delivery
         // (DELIVERY_LINK_COST = 3.25), so initiators stamp exactly as they
-        // would toward upstream. We do not enforce it on inbound
-        // LINKREQUESTs; older initiators send unstamped keys.
+        // would toward upstream. Inbound LINKREQUESTs are held to the
+        // same cost (§6.1.1, see handleLinkRequest's validateRequest).
         val stampTrailer = stamps.announceTrailer(
             announceStamp(id, "lxmf.delivery"),
             stamps.LXMF_DELIVERY_LINK_COST,
