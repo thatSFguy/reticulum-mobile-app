@@ -4,6 +4,7 @@ import io.github.thatsfguy.reticulum.InMemoryDestRepo
 import io.github.thatsfguy.reticulum.InMemoryIdentityRepo
 import io.github.thatsfguy.reticulum.InMemoryMsgRepo
 import io.github.thatsfguy.reticulum.TestVectors
+import io.github.thatsfguy.reticulum.crypto.Stamps
 import io.github.thatsfguy.reticulum.crypto.computeDestinationHash
 import io.github.thatsfguy.reticulum.link.Link
 import io.github.thatsfguy.reticulum.link.computeLinkId
@@ -59,18 +60,42 @@ class ResponderSessionLimitsTest {
             scope.testScheduler.runCurrent()
         }
 
-        suspend fun linkRequest(): ByteArray {
-            val (_, data) = Link.createInitiator(
-                peerLongTermSigPub = ByteArray(32) { 1 },
+        /** Initiator halves of the requests we sent, by link id, so a
+         *  handshake can be completed with a real LRRTT. */
+        val initiators = mutableMapOf<String, Link>()
+
+        /** A LINKREQUEST stamped at [cost] (SPEC §6.1.1). Defaults to the
+         *  cost our announce advertises, which the engine enforces. */
+        suspend fun linkRequest(
+            cost: Double = Stamps.LXMF_DELIVERY_LINK_COST,
+            signalling: ByteArray? = null,
+        ): ByteArray {
+            val (initiator, data) = Link.createInitiator(
+                peerLongTermSigPub = engine.ensureIdentity().sigPubKey!!,
                 peerDestHash = ourDest,
                 crypto = TestVectors.crypto,
                 nowMs = now,
-                linkCost = 0.0,
+                linkCost = cost,
             )
-            return buildPacket(
+            val payload = if (signalling == null) data else data.copyOfRange(0, 64) + signalling
+            val packet = buildPacket(
                 headerType = HEADER_1, destType = DEST_SINGLE, packetType = PACKET_LINKREQ,
-                destHash = ourDest, payload = data,
+                destHash = ourDest, payload = payload,
             )
+            initiator.setLinkIdFromPacket(parsePacket(packet)!!)
+            initiators[initiator.linkId!!.toHex()] = initiator
+            return packet
+        }
+
+        /** A request whose key misses our cost. */
+        suspend fun unstampedRequest(): ByteArray {
+            while (true) {
+                val packet = linkRequest(cost = 0.0)
+                val parsed = parsePacket(packet)!!
+                if (!Link.requestStampValid(parsed.destHash, parsed.payload, Stamps.LXMF_DELIVERY_LINK_COST)) {
+                    return packet
+                }
+            }
         }
 
         suspend fun receive(packet: ByteArray) {
@@ -85,13 +110,21 @@ class ResponderSessionLimitsTest {
             return computeLinkId(parsePacket(request)!!, TestVectors.crypto).toHex()
         }
 
-        suspend fun completeHandshake(linkId: ByteArray) = receive(buildPacket(
-            headerType = HEADER_1, destType = DEST_LINK, packetType = PACKET_DATA,
-            destHash = linkId, context = CTX_LRRTT, payload = ByteArray(32),
-        ))
+        fun lrProofs() = transport.sent.mapNotNull { parsePacket(it) }
+            .filter { it.packetType == PACKET_PROOF && it.context == CTX_LRPROOF }
 
-        fun proofsSent(): Int = transport.sent.mapNotNull { parsePacket(it) }
-            .count { it.packetType == PACKET_PROOF && it.context == CTX_LRPROOF }
+        /** Validate our LRPROOF as the initiator and send its LRRTT (SPEC §6.4.2). */
+        suspend fun completeHandshake(linkId: ByteArray) {
+            val initiator = initiators.getValue(linkId.toHex())
+            val proof = lrProofs().single { it.destHash.contentEquals(linkId) }
+            val result = initiator.validateProof(proof.payload, now) as Link.LrProofResult.Success
+            receive(buildPacket(
+                headerType = HEADER_1, destType = DEST_LINK, packetType = PACKET_DATA,
+                destHash = linkId, context = CTX_LRRTT, payload = result.rttData,
+            ))
+        }
+
+        fun proofsSent(): Int = lrProofs().size
     }
 
     private fun hexToId(hex: String) = ByteArray(hex.length / 2) {
@@ -163,6 +196,33 @@ class ResponderSessionLimitsTest {
         repeat(MAX_RESPONDER_SESSIONS * 2) { rig.now += LINK_REQUEST_REFILL_MS; rig.open() }
 
         assertTrue(established in rig.engine.responderSessionIds())
+    }
+
+    // SPEC §6.1.1: we enforce the link cost our announce advertises.
+    @Test fun `request missing our link cost gets no proof and no session`() = runTest {
+        val rig = Rig(this).also { it.start() }
+        rig.receive(rig.unstampedRequest())
+        assertEquals(0, rig.proofsSent())
+        assertTrue(rig.engine.responderSessionIds().isEmpty())
+    }
+
+    // SPEC §6.4.2: only a valid LRRTT establishes the link.
+    @Test fun `a real LRRTT establishes the session`() = runTest {
+        val rig = Rig(this).also { it.start() }
+        val id = rig.open()
+        assertFalse(rig.engine.isResponderEstablished(id))
+        rig.completeHandshake(hexToId(id))
+        assertTrue(rig.engine.isResponderEstablished(id))
+    }
+
+    // SPEC §6.6.3: a TCP peer asking for upstream's 256 KiB TCP MTU gets
+    // 500, which our HDLC framer and Resource code carry.
+    @Test fun `tcp request for a huge MTU is confirmed at 500`() = runTest {
+        val rig = Rig(this).also { it.start() }
+        rig.receive(rig.linkRequest(signalling = byteArrayOf(0x24, 0x00, 0x00)))
+        val proof = rig.lrProofs().single()
+        assertEquals(99, proof.payload.size)
+        assertEquals("2001f4", proof.payload.copyOfRange(96, 99).toHex())
     }
 }
 

@@ -5318,7 +5318,14 @@ class ReticulumEngine(
         throttledLinkRequestKinds.remove(kind)
 
         val (link, proofPayload) = runCatching {
-            io.github.thatsfguy.reticulum.link.Link.validateRequest(pkt, id, crypto)
+            io.github.thatsfguy.reticulum.link.Link.validateRequest(
+                pkt, id, crypto,
+                // SPEC §6.1.1: enforce the cost our announce advertises
+                // (§4.7 trailer), as RNS 1.6.2 does by default. Must stay
+                // the same value the announce builder passes.
+                requiredLinkCost = io.github.thatsfguy.reticulum.crypto.Stamps.LXMF_DELIVERY_LINK_COST,
+                maxMtu = linkMtuCeiling(kind),
+            )
         }.onFailure { _events.tryEmit(EngineEvent.Log("LINKREQUEST rejected: ${it.message}")) }
             .getOrNull() ?: return
 
@@ -5372,6 +5379,31 @@ class ReticulumEngine(
     }
 
     /**
+     * Largest link MTU we confirm to a peer whose LINKREQUEST arrived on
+     * [kind]. SPEC §6.6.3 / `RNS/Transport.py:2939-2966`: upstream clamps a
+     * request to a local destination to the receiving interface's HW_MTU,
+     * or to `Reticulum.MTU` (500) when that interface has neither
+     * AUTOCONFIGURE_MTU nor FIXED_MTU.
+     *
+     * None of our transports autoconfigure an MTU, so each gets 500:
+     *  - Ble / BtClassic / Usb: an RNode. Upstream's RNodeInterface (HW_MTU
+     *    508, no autoconfigure) lands on 500 too.
+     *  - KissTcp: a KISS TNC is a radio modem; a frame above its air MTU is
+     *    fragmented or lost.
+     *  - Tcp: upstream's TCP interfaces autoconfigure up to 256 KiB, but our
+     *    HDLC parser drops frames over 64 KiB, and our own initiator links
+     *    run at 500 on every transport, so 500 is what the Resource and
+     *    link code is exercised at. A larger value is a throughput upgrade
+     *    for later, not a correctness need.
+     * Exhaustive on purpose: a new transport kind has to make this choice.
+     */
+    private fun linkMtuCeiling(kind: TransportKind): Int = when (kind) {
+        TransportKind.Ble, TransportKind.BtClassic, TransportKind.Usb,
+        TransportKind.KissTcp, TransportKind.Tcp ->
+            io.github.thatsfguy.reticulum.link.LINK_DEFAULT_MTU
+    }
+
+    /**
      * Drop silent inbound sessions, and if still full, the least useful
      * one, so a new request always has a slot.
      *
@@ -5408,6 +5440,10 @@ class ReticulumEngine(
 
     internal suspend fun responderSessionIds(): Set<String> = sessionsLock.withLock {
         activeSessions.filterValues { it is ResponderLinkSession }.keys.toSet()
+    }
+
+    internal suspend fun isResponderEstablished(linkIdHex: String): Boolean = sessionsLock.withLock {
+        (activeSessions[linkIdHex] as? ResponderLinkSession)?.isEstablished == true
     }
 
     /**

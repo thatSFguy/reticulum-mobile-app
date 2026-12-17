@@ -274,19 +274,56 @@ class Link(private val crypto: CryptoProvider) {
 
     companion object {
         /**
+         * SPEC §6.1.1: is the LINKREQUEST's initiator X25519 key a stamped
+         * key at [cost]? Material is `dest_hash || initiator_Ed25519_pub`,
+         * the stamp is the X25519 pub (`RNS/Link.py:194-198`). Cost 0 means
+         * every key passes, which is how upstream accepts an unstamped
+         * request to a destination that requires nothing.
+         */
+        fun requestStampValid(destHash: ByteArray, payload: ByteArray, cost: Double): Boolean {
+            if (payload.size < ECPUBSIZE) return false
+            val peerXPub = payload.copyOfRange(0, 32)
+            val peerEdPub = payload.copyOfRange(32, ECPUBSIZE)
+            return io.github.thatsfguy.reticulum.crypto.Stamps.isStampedKey(
+                material = destHash + peerEdPub, x25519Pub = peerXPub, cost = cost,
+            )
+        }
+
+        /**
          * Responder: validate an incoming LINKREQUEST and produce an LRPROOF payload.
          *
+         * @param requiredLinkCost SPEC §6.1.1 cost the initiator's X25519 key
+         *   must meet: the link cost we announce in our §4.7 trailer. RNS
+         *   1.6.2 enforces this by default (`LR_STAMPS_ENFORCED = True`) and
+         *   refuses a request that misses it with no LRPROOF. Required on
+         *   purpose so a new call site has to decide.
+         * @param maxMtu the largest MTU the transport the request arrived on
+         *   can carry. A larger MTU in the request's signalling is clamped
+         *   to it before we echo it in the LRPROOF, as upstream does for
+         *   link requests to local destinations (`RNS/Transport.py:2939-2966`).
+         *   Without the clamp a peer could negotiate an MTU our framer
+         *   drops, stalling every big Resource part. Must be at least 500.
          * @return The new link (state=HANDSHAKE) and the LRPROOF payload to wrap in
          *   a PACKET_PROOF with context=CTX_LRPROOF addressed to the link_id.
+         * @throws IllegalArgumentException on a malformed request, an
+         *   unsupported mode, or a key that misses [requiredLinkCost].
          */
         suspend fun validateRequest(
             packet: Packet,
             ourIdentity: Identity,
             crypto: CryptoProvider,
+            requiredLinkCost: Double,
+            maxMtu: Int,
         ): Pair<Link, ByteArray> {
+            require(maxMtu >= LINK_DEFAULT_MTU) { "maxMtu $maxMtu below the base MTU $LINK_DEFAULT_MTU" }
             val data = packet.payload
             require(data.size == ECPUBSIZE || data.size == ECPUBSIZE + LINK_MTU_SIZE) {
                 "Invalid LINKREQUEST payload size ${data.size}"
+            }
+            // Before any key generation or signing: a refused request costs
+            // one SHA-256.
+            require(requestStampValid(packet.destHash, data, requiredLinkCost)) {
+                "link request stamp misses cost $requiredLinkCost"
             }
 
             val peerXPub = data.copyOfRange(0, 32)
@@ -296,7 +333,10 @@ class Link(private val crypto: CryptoProvider) {
             var mode = MODE_AES256_CBC
             if (data.size == ECPUBSIZE + LINK_MTU_SIZE) {
                 val sig = decodeSignalling(data.copyOfRange(ECPUBSIZE, ECPUBSIZE + LINK_MTU_SIZE))
-                if (sig.mtu > 0) mtu = sig.mtu
+                // 0 falls back to the base MTU (`mtu_from_lr_packet(packet)
+                // or RNS.Reticulum.MTU`). The clamp only lowers, like
+                // upstream's `if nh_mtu < path_mtu`.
+                if (sig.mtu > 0) mtu = minOf(sig.mtu, maxMtu)
                 mode = sig.mode
             }
             require(mode == MODE_AES256_CBC) { "Unsupported link mode 0x${mode.toString(16)}" }
