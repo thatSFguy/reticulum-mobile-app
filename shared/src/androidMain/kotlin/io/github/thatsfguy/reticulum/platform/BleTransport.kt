@@ -76,7 +76,6 @@ class BleTransport(
     }
 
     // Each callback completion resumes the corresponding suspending operation.
-    private var connectContinuation: kotlinx.coroutines.CancellableContinuation<Unit>? = null
     private var servicesContinuation: kotlinx.coroutines.CancellableContinuation<Unit>? = null
     private var mtuContinuation: kotlinx.coroutines.CancellableContinuation<Int>? = null
     private var descWriteContinuation: kotlinx.coroutines.CancellableContinuation<Unit>? = null
@@ -90,15 +89,21 @@ class BleTransport(
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     _state.value = TransportState.Disconnected
-                    val err = if (status != BluetoothGatt.GATT_SUCCESS)
-                        IllegalStateException("BLE disconnected, status=$status") else null
-                    if (err != null) {
-                        connectContinuation?.resumeWithException(err)
-                    } else {
-                        // Resume connect if it was waiting; otherwise propagate normal disconnect
-                        connectContinuation?.resumeWithException(IllegalStateException("BLE disconnected before ready"))
-                    }
-                    connectContinuation = null
+                    // Fail whatever step of connect() is waiting. Before,
+                    // this resumed a continuation nothing ever set, so a
+                    // connection that failed outright (status 133: the
+                    // device never answered) left connect() waiting on
+                    // service discovery forever, stuck at "Connecting…".
+                    val err = IllegalStateException(
+                        if (status != BluetoothGatt.GATT_SUCCESS) "BLE connection failed, status=$status"
+                        else "BLE disconnected before ready",
+                    )
+                    servicesContinuation?.resumeWithException(err)
+                    servicesContinuation = null
+                    mtuContinuation?.resumeWithException(err)
+                    mtuContinuation = null
+                    descWriteContinuation?.resumeWithException(err)
+                    descWriteContinuation = null
                 }
             }
         }
@@ -155,7 +160,10 @@ class BleTransport(
         if (_state.value == TransportState.Connected) return
         _state.value = TransportState.Connecting
         try {
-            connectAndDiscover()
+            // Backstop: a stack that never reports the connection at all
+            // must not leave the caller waiting forever.
+            withTimeoutOrNull(CONNECT_TIMEOUT_MS) { connectAndDiscover() }
+                ?: throw IllegalStateException("BLE connection timed out after ${CONNECT_TIMEOUT_MS / 1000} s")
             requestMtu(247)
             findNusCharacteristics()
             enableRxNotifications()
@@ -325,6 +333,9 @@ class BleTransport(
         /** How long [requestMtu] waits for onMtuChanged before going on
          *  at the current MTU. An LE peer answers in well under a second. */
         const val MTU_TIMEOUT_MS = 5_000L
+        /** Longest wait for connect + service discovery. Android's own LE
+         *  direct-connect attempt gives up at about 30 s. */
+        const val CONNECT_TIMEOUT_MS = 35_000L
         val NUS_SERVICE_UUID: UUID = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
         val NUS_TX_UUID:      UUID = UUID.fromString("6e400002-b5a3-f393-e0a9-e50e24dcca9e")
         val NUS_RX_UUID:      UUID = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")
