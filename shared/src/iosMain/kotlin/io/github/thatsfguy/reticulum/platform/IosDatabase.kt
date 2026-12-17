@@ -266,7 +266,8 @@ private class IosIdentityRepo(
                 enc = vault.seal(identity.encPrivKey),
                 sig = vault.seal(identity.sigPrivKey),
                 ratchet = identity.ratchetPrivKey?.let { vault.seal(it) },
-                previousRatchet = identity.previousRatchetPrivKey?.let { vault.seal(it) },
+                ratchetRing = io.github.thatsfguy.reticulum.crypto.Identity.packRatchetRing(identity.ratchetRing)
+                    ?.let { vault.seal(it) },
             )
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
@@ -290,8 +291,10 @@ private class IosIdentityRepo(
             sigPrivKeyEnc = sealed.sig,
             ratchetPrivKeyEnc = sealed.ratchet,
             previousRatchetPrivKey = null,
-            previousRatchetPrivKeyEnc = sealed.previousRatchet,
+            previousRatchetPrivKeyEnc = null,
             lastRatchetRotationMs = identity.lastRatchetRotationMs,
+            ratchetRing = null,
+            ratchetRingEnc = sealed.ratchetRing,
         )
     }
 
@@ -310,9 +313,7 @@ private class IosIdentityRepo(
                     ratchetPrivKey = row.ratchetPrivKeyEnc
                         ?.takeIf { it.isNotEmpty() }
                         ?.let { vault.unseal(it) },
-                    previousRatchetPrivKey = row.previousRatchetPrivKeyEnc
-                        ?.takeIf { it.isNotEmpty() }
-                        ?.let { vault.unseal(it) },
+                    ratchetRing = unsealRing(row.ratchetRingEnc),
                     lastRatchetRotationMs = row.lastRatchetRotationMs,
                 )
             }.getOrNull()?.let { return it }
@@ -332,9 +333,10 @@ private class IosIdentityRepo(
                     ratchetPrivKey = row.ratchetPrivKeyEnc
                         ?.takeIf { it.size == KeychainIdentityVault.RAW_PRIV_KEY_LEN }
                         ?.copyOf(),
-                    previousRatchetPrivKey = row.previousRatchetPrivKeyEnc
-                        ?.takeIf { it.size == KeychainIdentityVault.RAW_PRIV_KEY_LEN }
-                        ?.copyOf(),
+                    // A raw ring is a whole number of 32-byte keys; a
+                    // sealed blob is 65 + 32n bytes, never a multiple of
+                    // 32, so unpack's length check tells them apart.
+                    ratchetRing = io.github.thatsfguy.reticulum.crypto.Identity.unpackRatchetRing(row.ratchetRingEnc),
                     lastRatchetRotationMs = row.lastRatchetRotationMs,
                 )
                 runCatching { save(migrated) }  // best-effort upgrade to sealed
@@ -372,12 +374,29 @@ private class IosIdentityRepo(
     ): StoredIdentity? {
         if (row.encPrivKey.isEmpty() || row.sigPrivKey.isEmpty()) return null
         return StoredIdentity(
-            row.encPrivKey,
-            row.sigPrivKey,
-            row.ratchetPrivKey,
-            row.previousRatchetPrivKey,
-            row.lastRatchetRotationMs,
+            encPrivKey = row.encPrivKey,
+            sigPrivKey = row.sigPrivKey,
+            ratchetPrivKey = row.ratchetPrivKey,
+            ratchetRing = io.github.thatsfguy.reticulum.crypto.Identity.unpackRatchetRing(row.ratchetRing),
+            lastRatchetRotationMs = row.lastRatchetRotationMs,
         )
+    }
+
+    /** Unseal the ring blob. Failure yields an empty ring rather than
+     *  failing the whole identity load: a lost ring only costs decrypt
+     *  tolerance for stragglers, a failed load costs the identity. A
+     *  locked-Keychain failure still surfaces, because the enc/sig
+     *  unseal beside this fails the same way. */
+    private suspend fun unsealRing(sealed: ByteArray?): List<ByteArray> {
+        if (sealed == null || sealed.isEmpty()) return emptyList()
+        return try {
+            io.github.thatsfguy.reticulum.crypto.Identity.unpackRatchetRing(vault.unseal(sealed))
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Throwable) {
+            println("[IosIdentityRepo] ratchet ring unseal failed; starting with an empty ring: ${e.message}")
+            emptyList()
+        }
     }
 
     /** Vault-sealed forms of every private key on the identity row.
@@ -387,7 +406,7 @@ private class IosIdentityRepo(
         val enc: ByteArray,
         val sig: ByteArray,
         val ratchet: ByteArray?,
-        val previousRatchet: ByteArray?,
+        val ratchetRing: ByteArray?,
     )
 }
 

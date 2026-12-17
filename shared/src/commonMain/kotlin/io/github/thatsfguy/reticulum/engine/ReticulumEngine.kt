@@ -1323,7 +1323,7 @@ class ReticulumEngine(
                 stored.encPrivKey,
                 stored.sigPrivKey,
                 stored.ratchetPrivKey,
-                stored.previousRatchetPrivKey,
+                stored.ratchetRing,
             )
             // Restore the rotation clock. Before this was persisted,
             // every cold start saw 0 → shouldRotateRatchet fired on the
@@ -1359,7 +1359,7 @@ class ReticulumEngine(
                 encPrivKey = id.encPrivKey!!,
                 sigPrivKey = id.sigPrivKey!!,
                 ratchetPrivKey = id.ratchetPrivKey,
-                previousRatchetPrivKey = id.previousRatchetPrivKey,
+                ratchetRing = id.ratchetRing,
                 lastRatchetRotationMs = lastRatchetRotationMs,
             ))
         }
@@ -2862,7 +2862,7 @@ class ReticulumEngine(
             // `source_hash(16) + sig(64) + msgpack`.
             var stored = 0
             val ourDest = ourDestHash()
-            val decryptKeys = listOfNotNull(id.ratchetPrivKey, id.previousRatchetPrivKey, id.encPrivKey)
+            val decryptKeys = id.decryptCandidates()
             for (blob in result.messagesReceived) {
                 runCatching {
                     val plaintext = openPropagatedBody(blob, ourDest, decryptKeys, id.hash!!, tokenCrypto)
@@ -3015,7 +3015,7 @@ class ReticulumEngine(
             encPrivKey = id.encPrivKey!!,
             sigPrivKey = id.sigPrivKey!!,
             ratchetPrivKey = id.ratchetPrivKey,
-            previousRatchetPrivKey = id.previousRatchetPrivKey,
+            ratchetRing = id.ratchetRing,
             lastRatchetRotationMs = lastRatchetRotationMs,
         ))
         identity = id
@@ -3602,7 +3602,7 @@ class ReticulumEngine(
                 encPrivKey = id.encPrivKey!!,
                 sigPrivKey = id.sigPrivKey!!,
                 ratchetPrivKey = id.ratchetPrivKey,
-                previousRatchetPrivKey = id.previousRatchetPrivKey,
+                ratchetRing = id.ratchetRing,
                 lastRatchetRotationMs = lastRatchetRotationMs,
             ))
             _events.tryEmit(EngineEvent.Log("ratchet rotated"))
@@ -6177,16 +6177,13 @@ class ReticulumEngine(
         val id = ensureIdentity()
         // Candidate decrypt keys, tried in order of likelihood:
         //   1. current ratchet  — most recent peer announces will use this
-        //   2. previous ratchet — for in-flight messages encrypted just before
-        //                         our last rotation (peers may not have seen
-        //                         the new announce yet); see Identity.rotateRatchet
+        //   2. ratchet ring, newest → oldest — in-flight messages encrypted
+        //                         before one of our rotations (peers may not
+        //                         have seen the new announce yet). SPEC §7.4
         //   3. long-term enc    — fallback for peers that don't track our
         //                         ratchet at all (Sideband sometimes does this)
-        val candidates = listOfNotNull(
-            id.ratchetPrivKey,
-            id.previousRatchetPrivKey,
-            id.encPrivKey,
-        )
+        // See Identity.decryptCandidates / RATCHET_RING_SIZE.
+        val candidates = id.decryptCandidates()
         val plaintext = runCatching { tokenCrypto.decrypt(pkt.payload, candidates, id.hash!!) }
             .onFailure { _events.tryEmit(EngineEvent.Log("decrypt fail: ${it.message}")) }
             .getOrNull() ?: return

@@ -2,6 +2,7 @@ package io.github.thatsfguy.reticulum.android.storage
 
 import android.content.Context
 import android.util.Log
+import io.github.thatsfguy.reticulum.crypto.Identity
 import io.github.thatsfguy.reticulum.crypto.IdentityVault
 import io.github.thatsfguy.reticulum.engine.MAX_DESTINATIONS_PER_EXEMPT_ASPECT
 import io.github.thatsfguy.reticulum.store.DestinationRepository
@@ -240,7 +241,7 @@ internal class IdentityRepoImpl(
                 enc = vault.seal(identity.encPrivKey),
                 sig = vault.seal(identity.sigPrivKey),
                 ratchet = identity.ratchetPrivKey?.let { vault.seal(it) },
-                previousRatchet = identity.previousRatchetPrivKey?.let { vault.seal(it) },
+                ratchetRing = Identity.packRatchetRing(identity.ratchetRing)?.let { vault.seal(it) },
             )
         } catch (permanent: KeystoreUnavailableException) {
             Log.w(
@@ -263,9 +264,11 @@ internal class IdentityRepoImpl(
                 encPrivKeyEnc = null,
                 sigPrivKeyEnc = null,
                 ratchetPrivKeyEnc = null,
-                previousRatchetPrivKey = identity.previousRatchetPrivKey,
+                previousRatchetPrivKey = null,
                 previousRatchetPrivKeyEnc = null,
                 lastRatchetRotationMs = identity.lastRatchetRotationMs,
+                ratchetRing = Identity.packRatchetRing(identity.ratchetRing),
+                ratchetRingEnc = null,
             ))
             return
         } catch (cancel: kotlinx.coroutines.CancellationException) {
@@ -297,8 +300,10 @@ internal class IdentityRepoImpl(
             sigPrivKeyEnc = sealed.sig,
             ratchetPrivKeyEnc = sealed.ratchet,
             previousRatchetPrivKey = null,
-            previousRatchetPrivKeyEnc = sealed.previousRatchet,
+            previousRatchetPrivKeyEnc = null,
             lastRatchetRotationMs = identity.lastRatchetRotationMs,
+            ratchetRing = null,
+            ratchetRingEnc = sealed.ratchetRing,
         ))
     }
 
@@ -323,9 +328,7 @@ internal class IdentityRepoImpl(
                     ratchetPrivKey = row.ratchetPrivKeyEnc
                         ?.takeIf { it.isNotEmpty() }
                         ?.let { vault.unseal(it) },
-                    previousRatchetPrivKey = row.previousRatchetPrivKeyEnc
-                        ?.takeIf { it.isNotEmpty() }
-                        ?.let { vault.unseal(it) },
+                    ratchetRing = unsealRing(row.ratchetRingEnc),
                     lastRatchetRotationMs = row.lastRatchetRotationMs,
                 )
             }.getOrNull() ?: legacyPlaintext(row)
@@ -351,13 +354,22 @@ internal class IdentityRepoImpl(
 
     private fun legacyPlaintext(row: IdentityEntity): StoredIdentity? {
         if (row.encPrivKey.isEmpty() || row.sigPrivKey.isEmpty()) return null
-        return StoredIdentity(
-            row.encPrivKey,
-            row.sigPrivKey,
-            row.ratchetPrivKey,
-            row.previousRatchetPrivKey,
-            row.lastRatchetRotationMs,
-        )
+        return row.toModel()
+    }
+
+    /** Unseal the ring blob. Failure yields an empty ring rather than
+     *  failing the whole identity load: a lost ring only costs decrypt
+     *  tolerance for stragglers, a failed load costs the identity. A
+     *  locked-vault failure still surfaces, because the enc/sig unseal
+     *  beside this fails the same way. */
+    private suspend fun unsealRing(sealed: ByteArray?): List<ByteArray> {
+        if (sealed == null || sealed.isEmpty()) return emptyList()
+        return runCatching { Identity.unpackRatchetRing(vault.unseal(sealed)) }
+            .getOrElse {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w("ReticulumEngine", "ratchet ring unseal failed; starting with an empty ring", it)
+                emptyList()
+            }
     }
 
     /** Vault-sealed forms of every private key on the identity row.
@@ -367,7 +379,7 @@ internal class IdentityRepoImpl(
         val enc: ByteArray,
         val sig: ByteArray,
         val ratchet: ByteArray?,
-        val previousRatchet: ByteArray?,
+        val ratchetRing: ByteArray?,
     )
 }
 
@@ -578,11 +590,11 @@ private class MessageRepoImpl(private val dao: MessageDao) : MessageRepository {
 // ---- Mappers ----------------------------------------------------------
 
 private fun IdentityEntity.toModel() = StoredIdentity(
-    encPrivKey,
-    sigPrivKey,
-    ratchetPrivKey,
-    previousRatchetPrivKey,
-    lastRatchetRotationMs,
+    encPrivKey = encPrivKey,
+    sigPrivKey = sigPrivKey,
+    ratchetPrivKey = ratchetPrivKey,
+    ratchetRing = Identity.unpackRatchetRing(ratchetRing),
+    lastRatchetRotationMs = lastRatchetRotationMs,
 )
 
 internal fun DestinationEntity.toModel() = StoredDestination(

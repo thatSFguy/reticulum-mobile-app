@@ -9,7 +9,8 @@ data class StoredIdentity(
     val encPrivKey: ByteArray,
     val sigPrivKey: ByteArray,
     val ratchetPrivKey: ByteArray?,
-    // The rotated-out ratchet privkey and the wall-clock ms of the last
+    // The ring of rotated-out ratchet privkeys (newest first, capped at
+    // Identity.RATCHET_RING_SIZE) and the wall-clock ms of the last
     // rotation. Both MUST survive process death: peers cache our
     // announced ratchet pub for up to 30 days (upstream RATCHET_EXPIRY)
     // and keep encrypting to it until they see a fresh announce — over
@@ -18,7 +19,9 @@ data class StoredIdentity(
     // (rotation clock reset to 0) and two restarts inside the 30-min
     // window discarded a ratchet peers were still encrypting to:
     // silent inbound drop. SPEC §7.4.
-    val previousRatchetPrivKey: ByteArray? = null,
+    // Storage serializes this with Identity.packRatchetRing (32-byte keys
+    // concatenated) and vault-seals it as one blob.
+    val ratchetRing: List<ByteArray> = emptyList(),
     val lastRatchetRotationMs: Long = 0L,
 )
 

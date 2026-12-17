@@ -19,7 +19,7 @@ import java.io.File
         RrcRoomEntity::class,
         RrcMessageEntity::class,
     ],
-    version = 23,
+    version = 24,
     exportSchema = true,
 )
 internal abstract class ReticulumDatabase : RoomDatabase() {
@@ -464,6 +464,46 @@ internal abstract class ReticulumDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v24: ratchet RING (SPEC §7.4). The single rotated-out ratchet
+         * privkey added in v18 becomes a ring of up to
+         * Identity.RATCHET_RING_SIZE keys, newest first, so a peer that
+         * encrypted to a ratchet two or more rotations old can still be
+         * decrypted.
+         *
+         * Adds a plaintext/sealed column pair for the packed ring and
+         * MOVES the v18 previous-key pair into it. The move is a straight
+         * byte copy, and that is deliberate: a packed one-key ring is the
+         * bare 32-byte key (Identity.packRatchetRing), so the plaintext
+         * column copies as-is, and a vault blob sealed over that key is
+         * exactly a sealed one-key ring — no unseal/re-seal (which a SQL
+         * migration couldn't do, and which would fail while the device is
+         * locked anyway). The old pair is then NULLed so the superseded
+         * key doesn't linger in a dead column (secure_delete zeroes the
+         * freed bytes). Room runs a migration in one transaction, so the
+         * copy and the clear land together or not at all.
+         *
+         * Only ratchet columns are touched: the long-term enc/sig keys,
+         * the current ratchet and the rotation clock are not read or
+         * written here. Covered by RatchetRingMigrationTest.
+         */
+        internal val MIGRATION_23_24 = object : Migration(23, 24) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE identity ADD COLUMN ratchetRing BLOB")
+                db.execSQL("ALTER TABLE identity ADD COLUMN ratchetRingEnc BLOB")
+                db.execSQL(
+                    "UPDATE identity SET " +
+                        "ratchetRing = previousRatchetPrivKey, " +
+                        "ratchetRingEnc = previousRatchetPrivKeyEnc",
+                )
+                db.execSQL(
+                    "UPDATE identity SET " +
+                        "previousRatchetPrivKey = NULL, " +
+                        "previousRatchetPrivKeyEnc = NULL",
+                )
+            }
+        }
+
         internal val MIGRATION_21_22 = object : Migration(21, 22) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // Carry a joined flag from a de-normalised row onto its
@@ -607,6 +647,7 @@ internal abstract class ReticulumDatabase : RoomDatabase() {
                     MIGRATION_20_21,
                     MIGRATION_21_22,
                     MIGRATION_22_23,
+                    MIGRATION_23_24,
                 )
                 // Pre-v6 alpha installs are still wiped on schema mismatch.
                 // From v6 forward we add real migrations so users keep their
