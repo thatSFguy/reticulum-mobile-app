@@ -1,0 +1,3 @@
+• Messages no longer wait minutes after the phone sleeps: a link that went silent is closed and rebuilt instead of reused (#69).
+• Long text messages now go as a Resource, as LXMF does, so they cross LoRa.
+• Spec fixes: path requests answered, announces carry all LXMF fields, incoming link stamps checked, 144 old ratchet keys kept, fixes to file and page transfers, LoRa re-announce every 10 min.
