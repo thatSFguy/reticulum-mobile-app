@@ -88,7 +88,7 @@ class LinkLxmfRecipientTest {
         rig.announceKnown(alice)
 
         val forwarded = container(alice, recipient = mallory.dest)
-        rig.engine.handleLinkLxmf(forwarded, alice.hex, null, null, null)
+        rig.engine.handleLinkLxmf(forwarded, alice.hex, null, null, null, null)
 
         assertEquals(0, rig.messages.getAll().size, "a message for someone else must not be stored")
     }
@@ -98,7 +98,7 @@ class LinkLxmfRecipientTest {
         val alice = party()
         rig.announceKnown(alice)
 
-        rig.engine.handleLinkLxmf(container(alice, rig.us()), alice.hex, null, null, null)
+        rig.engine.handleLinkLxmf(container(alice, rig.us()), alice.hex, null, null, null, null)
 
         val row = rig.messages.getAll().single()
         assertEquals("verified", row.state)
@@ -111,7 +111,7 @@ class LinkLxmfRecipientTest {
         val relay = party()
         rig.announceKnown(alice)
 
-        rig.engine.handleLinkLxmf(container(alice, rig.us()), alice.hex, null, null, relay.hex)
+        rig.engine.handleLinkLxmf(container(alice, rig.us()), alice.hex, null, null, null, relay.hex)
 
         assertEquals(relay.hex, rig.messages.getAll().single().arrivedViaDest, "SPEC 5.9.8 relay routing")
     }
@@ -130,7 +130,7 @@ class LinkLxmfRecipientTest {
             timestampSeconds = 1_700_000_000.0,
             crypto = crypto,
         )
-        rig.engine.handleLinkLxmf(forged, claimedAuthor.hex, null, null, mallory.hex)
+        rig.engine.handleLinkLxmf(forged, claimedAuthor.hex, null, null, null, mallory.hex)
 
         val row = rig.messages.getAll().single()
         assertEquals("unverified", row.state)

@@ -162,7 +162,7 @@ class ResponderHandshakeSpecTest {
             crypto = crypto,
             sender = { sent += it },
             nowMs = { 1_700_000_000_000L },
-            onLxmfReceived = { _, _, _, _, _ -> },
+            onLxmfReceived = { _, _, _, _, _, _ -> },
             onClose = { _, reason -> rig.closedReason = reason },
         )
         rig = Rig(session, link, sent)

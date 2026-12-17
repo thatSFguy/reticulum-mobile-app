@@ -618,6 +618,7 @@ private class IosMessageRepo(
                 attachmentToken = message.attachmentToken,
                 attachmentSize = message.attachmentSize?.toLong(),
                 audioMode = message.audioMode?.toLong(),
+                meshHops = message.meshHops?.toLong(),
             )
             val id = q.lastInsertRowId().executeAsOne()
             afterCommit { onChange() }
@@ -1038,6 +1039,7 @@ private fun io.github.thatsfguy.reticulum.storage.Messages.toStoredMessage(): St
         attachmentToken = attachmentToken,
         attachmentSize = attachmentSize?.toInt(),
         audioMode = audioMode?.toInt(),
+        meshHops = meshHops?.toInt(),
     )
 
 // Telemetry JSON encode/decode — deliberately the same trivial encoder

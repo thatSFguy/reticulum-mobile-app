@@ -267,7 +267,10 @@ CREATE TABLE messages (
     -- Non-null marks this row's attachment as a voice clip so the UI
     -- shows an inline player; the clip bytes reuse the attachment*
     -- columns above. Mirrors the Android Room v17 audioMode column.
-    audioMode         INTEGER
+    audioMode         INTEGER,
+    -- LoRa hops inside an ALN mesh (KISS 0xE1). Mirrors the Android
+    -- Room v25 meshHops column; see StoredMessage.meshHops.
+    meshHops          INTEGER
 );
 
 CREATE INDEX idx_messages_messageId ON messages(messageId);
@@ -279,13 +282,15 @@ INSERT INTO messages (
     attempts, lastAttempt, lastError, rawPacket, packetHash, rssi,
     hopCount, imageBytes, messageId, replyToMessageId, reactionsJson,
     arrivedViaDest, attachmentName, attachmentBytes,
-    imageToken, imageSize, attachmentToken, attachmentSize, audioMode
+    imageToken, imageSize, attachmentToken, attachmentSize, audioMode,
+    meshHops
 ) VALUES (
     ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?,
     ?, ?, ?,
-    ?, ?, ?, ?, ?
+    ?, ?, ?, ?, ?,
+    ?
 );
 
 selectMessageByMessageId:

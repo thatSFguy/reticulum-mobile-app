@@ -2,16 +2,13 @@ package io.github.thatsfguy.reticulum.platform
 
 import io.github.thatsfguy.reticulum.transport.BleWriteMode
 import io.github.thatsfguy.reticulum.transport.CMD_DATA
-import io.github.thatsfguy.reticulum.transport.CMD_STAT_RSSI
-import io.github.thatsfguy.reticulum.transport.CMD_STAT_SNR
+import io.github.thatsfguy.reticulum.transport.RadioSidecar
 import io.github.thatsfguy.reticulum.transport.IncomingPacket
 import io.github.thatsfguy.reticulum.transport.KissParser
 import io.github.thatsfguy.reticulum.transport.Transport
 import io.github.thatsfguy.reticulum.transport.TransportState
 import io.github.thatsfguy.reticulum.transport.bleWriteModeFor
 import io.github.thatsfguy.reticulum.transport.buildKissFrame
-import io.github.thatsfguy.reticulum.transport.decodeRssi
-import io.github.thatsfguy.reticulum.transport.decodeSnr
 import kotlinx.cinterop.BetaInteropApi
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
@@ -91,9 +88,6 @@ class IosBleTransport(
     private var txChar: CBCharacteristic? = null
     private var rxChar: CBCharacteristic? = null
 
-    /** RSSI/SNR sidecar values received just before the next CMD_DATA frame. */
-    private var pendingRssi: Int? = null
-    private var pendingSnr: Double? = null
 
     private val writeLock = Mutex()
 
@@ -147,17 +141,11 @@ class IosBleTransport(
      *  to report. */
     private var lastWriteError: String? = null
 
+    /** RSSI / SNR / ALN mesh hops sent just before each CMD_DATA frame. */
+    private val sidecar = RadioSidecar()
+
     private val parser = KissParser { cmd, payload ->
-        when (cmd) {
-            CMD_STAT_RSSI -> if (payload.isNotEmpty()) pendingRssi = decodeRssi(payload[0])
-            CMD_STAT_SNR  -> if (payload.isNotEmpty()) pendingSnr  = decodeSnr(payload[0])
-            CMD_DATA      -> {
-                _incoming.tryEmit(IncomingPacket(packet = payload, rssi = pendingRssi, snr = pendingSnr))
-                pendingRssi = null
-                pendingSnr  = null
-            }
-            else -> Unit
-        }
+        sidecar.accept(cmd, payload)?.let { _incoming.tryEmit(it) }
     }
 
     // Single delegate object implementing both protocols so we hold one

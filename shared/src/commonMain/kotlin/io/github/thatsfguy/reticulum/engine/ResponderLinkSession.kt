@@ -87,6 +87,7 @@ class ResponderLinkSession internal constructor(
         plaintextLxmf: ByteArray,
         senderDestHashHex: String,
         rssi: Int?,
+        meshHops: Int?,
         hopCount: Int?,
         linkPeerDestHashHex: String?,
     ) -> Unit,
@@ -152,7 +153,7 @@ class ResponderLinkSession internal constructor(
             val linkMsg = runCatching { unpackLinkMessage(plain, crypto) }.getOrNull()
             if (linkMsg != null) {
                 logger("Resource decoded as link-LXMF, sender=${linkMsg.sourceHash.toHex()}")
-                onLxmfReceived(plain, linkMsg.sourceHash.toHex(), null, null, peerDestHashHex)
+                onLxmfReceived(plain, linkMsg.sourceHash.toHex(), null, null, null, peerDestHashHex)
                 return@LinkResourceReceiver
             }
 
@@ -173,7 +174,7 @@ class ResponderLinkSession internal constructor(
             }
             if (directMsg != null) {
                 logger("Resource decoded as direct LXMF, sender=${directMsg.sourceHash.toHex()}")
-                onLxmfReceived(plain, directMsg.sourceHash.toHex(), null, null, peerDestHashHex)
+                onLxmfReceived(plain, directMsg.sourceHash.toHex(), null, null, null, peerDestHashHex)
                 return@LinkResourceReceiver
             }
 
@@ -222,13 +223,13 @@ class ResponderLinkSession internal constructor(
     @Volatile var peerDestHashHex: String? = null
         private set
 
-    override suspend fun handlePacket(pkt: Packet, rssi: Int?) {
+    override suspend fun handlePacket(pkt: Packet, rssi: Int?, meshHops: Int?) {
         lastActivityMs = nowMs()
         val ctx = pkt.context
         logger("rx ctx=0x${ctx.toString(16).padStart(2, '0')} payload=${pkt.payload.size}B")
 
         when (ctx) {
-            CTX_NONE -> handleData(pkt, rssi)
+            CTX_NONE -> handleData(pkt, rssi, meshHops)
             CTX_KEEPALIVE -> handleKeepAlive(pkt)
             CTX_LINKCLOSE -> {
                 // Per spec §6.7.3 the LINKCLOSE body is the link_id
@@ -319,7 +320,7 @@ class ResponderLinkSession internal constructor(
         }
     }
 
-    private suspend fun handleData(pkt: Packet, rssi: Int?) {
+    private suspend fun handleData(pkt: Packet, rssi: Int?, meshHops: Int?) {
         // HANDSHAKE as well as ACTIVE: upstream's Link.receive decrypts and
         // proves CONTEXT_NONE DATA in either state. The link stays in
         // HANDSHAKE until a valid LRRTT (SPEC §6.4.2); accepting the data
@@ -347,7 +348,7 @@ class ResponderLinkSession internal constructor(
             .getOrNull() ?: return
         val senderHashHex = msg.sourceHash.toHex()
 
-        onLxmfReceived(plaintext, senderHashHex, rssi, pkt.hops, peerDestHashHex)
+        onLxmfReceived(plaintext, senderHashHex, rssi, meshHops, pkt.hops, peerDestHashHex)
     }
 
     /**

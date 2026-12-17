@@ -166,6 +166,8 @@ internal data class MessageEntity(
     // Mode byte (AudioMode.*) when this row is a playable audio clip; the
     // bytes reuse the attachment-store columns above. Null otherwise.
     val audioMode: Int? = null,
+    // ---- v25 ALN mesh hops (KISS 0xE1) — see StoredMessage.meshHops ----
+    val meshHops: Int? = null,
 )
 
 // ---- Reticulum Relay Chat (RRC) — experimental, gated by the

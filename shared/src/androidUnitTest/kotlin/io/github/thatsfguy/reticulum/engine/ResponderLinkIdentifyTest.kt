@@ -177,7 +177,7 @@ class ResponderLinkIdentifyTest {
             crypto = crypto,
             sender = { sentPackets.add(it) },
             nowMs = { 1_700_000_000_000L },
-            onLxmfReceived = { _, _, _, _, _ -> /* unused in these tests */ },
+            onLxmfReceived = { _, _, _, _, _, _ -> /* unused in these tests */ },
             onClose = { _, _ -> /* unused */ },
             logger = { },
         )

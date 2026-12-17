@@ -1,0 +1,4 @@
+-- Migration v14 → v15: messages.meshHops, the LoRa hop count an ALN
+-- node reports in KISS command 0xE1 (issue #70). Mirrors the Android
+-- Room v24 → v25 migration. Nullable, no backfill.
+ALTER TABLE messages ADD COLUMN meshHops INTEGER;

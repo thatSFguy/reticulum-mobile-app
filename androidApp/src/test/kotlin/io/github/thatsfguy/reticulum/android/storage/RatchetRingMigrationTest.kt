@@ -91,7 +91,7 @@ class RatchetRingMigrationTest {
 
     private fun openMigrated(): ReticulumDatabase =
         Room.databaseBuilder(ctx, ReticulumDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(ReticulumDatabase.MIGRATION_23_24)
+            .addMigrations(ReticulumDatabase.MIGRATION_23_24, ReticulumDatabase.MIGRATION_24_25)
             .allowMainThreadQueries()
             .build()
             .also { room = it }

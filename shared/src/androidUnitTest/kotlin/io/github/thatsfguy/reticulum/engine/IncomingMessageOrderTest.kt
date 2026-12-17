@@ -43,7 +43,7 @@ class IncomingMessageOrderTest {
             title = "", content = "reply",
             timestampSeconds = (now - 300L) / 1000.0, crypto = crypto,
         )
-        engine.handleLinkLxmf(body, peerDest.toHex(), null, null, null)
+        engine.handleLinkLxmf(body, peerDest.toHex(), null, null, null, null)
         return messages.getAll().single { it.direction == "incoming" }.timestamp
     }
 

@@ -175,6 +175,13 @@ data class StoredMessage(
      *  [attachmentSize]); this field marks the row as a playable clip and
      *  records which codec produced it. */
     val audioMode: Int? = null,
+    /** LoRa hops the packet took inside an ALN mesh, as the node
+     *  reports it in KISS command 0xE1 (1 = heard from its origin).
+     *  Separate from [hopCount], which is Reticulum's own count and
+     *  stays 0 across the mesh because ALN relays below Reticulum.
+     *  Null when the node didn't report it (stock RNodes, TCP, older
+     *  ALN firmware) and on outgoing messages. */
+    val meshHops: Int? = null,
 )
 
 interface IdentityRepository {

@@ -200,4 +200,44 @@ class KissTest {
         assertEquals(CMD_DATA, frames[0].first)
         assertContentEquals(byteArrayOf(0x09, 0x09), frames[0].second)
     }
+
+    // ---- Issue #70: ALN mesh hops (CMD_MESH_HOPS 0xE1) ------------------
+
+    private fun sidecarRun(vararg frames: Pair<Int, ByteArray>): List<IncomingPacket> {
+        val sidecar = RadioSidecar()
+        val out = mutableListOf<IncomingPacket>()
+        val parser = KissParser { cmd, payload -> sidecar.accept(cmd, payload)?.let { out += it } }
+        for ((cmd, data) in frames) parser.feed(buildKissFrame(cmd, data))
+        return out
+    }
+
+    @Test
+    fun meshHopsRideWithTheNextPacketOnly() {
+        val got = sidecarRun(
+            CMD_STAT_RSSI to byteArrayOf((-63 + 157).toByte()),
+            CMD_STAT_SNR to byteArrayOf(29),
+            CMD_MESH_HOPS to byteArrayOf(2),
+            CMD_DATA to byteArrayOf(0x11),
+            CMD_STAT_RSSI to byteArrayOf((-70 + 157).toByte()),
+            CMD_STAT_SNR to byteArrayOf(20),
+            CMD_DATA to byteArrayOf(0x22),
+        )
+        assertEquals(2, got.size)
+        assertEquals(-63, got[0].rssi)
+        assertEquals(7.25, got[0].snr)
+        assertEquals(2, got[0].meshHops)
+        assertEquals(-70, got[1].rssi)
+        assertEquals(null, got[1].meshHops, "a count must not carry over to a packet that came without one")
+    }
+
+    @Test
+    fun meshHopsOutsideOneToSixteenAreDropped() {
+        assertEquals(null, decodeMeshHops(0))
+        assertEquals(1, decodeMeshHops(1))
+        assertEquals(16, decodeMeshHops(16))
+        assertEquals(null, decodeMeshHops(17))
+        assertEquals(null, decodeMeshHops(0xFF.toByte()))
+        val got = sidecarRun(CMD_MESH_HOPS to byteArrayOf(), CMD_DATA to byteArrayOf(0x33))
+        assertEquals(null, got.single().meshHops, "an empty 0xE1 frame carries no count")
+    }
 }

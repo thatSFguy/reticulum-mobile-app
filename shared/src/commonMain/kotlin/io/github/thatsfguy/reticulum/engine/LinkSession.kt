@@ -52,7 +52,7 @@ interface LinkPump {
      *  the RNode's CMD_STAT_RSSI frame; TCP is null). The responder
      *  session uses both [Packet.hops] and rssi to attach link-quality
      *  metadata to each saved incoming LXMF message. */
-    suspend fun handlePacket(pkt: Packet, rssi: Int? = null)
+    suspend fun handlePacket(pkt: Packet, rssi: Int? = null, meshHops: Int? = null)
 
     /** Release any resources held by the session — e.g. cancel the
      *  initiator-side KEEPALIVE loop (§6.7). Idempotent. Default is
@@ -1576,7 +1576,7 @@ class LinkSession internal constructor(
      * Engine pump → session entry point. Called whenever an inbound
      * packet's destHash matches this session's link_id.
      */
-    override suspend fun handlePacket(pkt: Packet, rssi: Int?) {
+    override suspend fun handlePacket(pkt: Packet, rssi: Int?, meshHops: Int?) {
         logger("session rx pt=${pkt.packetType} ctx=0x${pkt.context.toString(16).padStart(2, '0')} payload=${pkt.payload.size}B")
 
         // Refresh the keepalive staleness clock + rx stats for EVERY

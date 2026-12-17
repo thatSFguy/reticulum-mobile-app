@@ -2198,10 +2198,17 @@ private fun MessageBubble(
                 // carry radio metrics) or before v0.1.85 (column was
                 // populated only opportunistically). hopCount is null
                 // for messages saved before the v8 migration.
-                if (!outgoing && (msg.rssi != null || msg.hopCount != null)) {
+                if (!outgoing && (msg.rssi != null || msg.hopCount != null || msg.meshHops != null)) {
                     val parts = buildList {
                         msg.rssi?.let { add("$it dBm") }
-                        msg.hopCount?.let {
+                        // ALN mesh hops (issue #70). Reticulum sees the
+                        // mesh as one link, so its own count reads 0 and
+                        // is dropped in favour of the mesh count; any
+                        // Reticulum hops beyond the mesh still show.
+                        msg.meshHops?.let {
+                            add("$it mesh hop${if (it != 1) "s" else ""}")
+                        }
+                        msg.hopCount?.takeUnless { msg.meshHops != null && it == 0 }?.let {
                             add("$it hop${if (it != 1) "s" else ""}")
                         }
                     }
@@ -2624,6 +2631,7 @@ private fun MessageInfoSheet(msg: StoredMessage, onDismiss: () -> Unit) {
             InfoRow("State", msg.state)
             InfoRow("RSSI", msg.rssi?.let { "$it dBm" })
             InfoRow("Hops", msg.hopCount?.toString())
+            InfoRow("Mesh hops", msg.meshHops?.toString())
             if (msg.direction == "outgoing") {
                 InfoRow("Attempts", msg.attempts.takeIf { it > 0 }?.toString())
                 InfoRow("Last error", msg.lastError)

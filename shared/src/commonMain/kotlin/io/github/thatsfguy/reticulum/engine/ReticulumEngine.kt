@@ -3392,7 +3392,7 @@ class ReticulumEngine(
      *  directly. */
     /** Test seam: run one raw inbound packet through the normal router. */
     internal suspend fun forTest_handleIncoming(rawPacket: ByteArray, kind: TransportKind) =
-        handleIncoming(rawPacket, null, kind)
+        handleIncoming(rawPacket, null, null, kind)
 
     internal suspend fun forTest_sendToDestination(destHashHex: String, packet: ByteArray) {
         sendToDestination(destHashHex, packet)
@@ -3438,7 +3438,7 @@ class ReticulumEngine(
                 // Serialize inbound across transports so dedup + the
                 // durable check-then-insert are atomic (see inboundMutex).
                 runCatching {
-                    inboundMutex.withLock { handleIncoming(incoming.packet, incoming.rssi, kind) }
+                    inboundMutex.withLock { handleIncoming(incoming.packet, incoming.rssi, incoming.meshHops, kind) }
                 }.onFailure { _events.tryEmit(EngineEvent.Log("rx error: ${it.message}")) }
             }
         }
@@ -5165,7 +5165,10 @@ class ReticulumEngine(
         ))
     }.getOrNull()
 
-    private suspend fun handleIncoming(rawPacket: ByteArray, rssi: Int?, kind: TransportKind) {
+    /** [meshHops]: LoRa hops inside an ALN mesh, from the radio's
+     *  KISS sidecar (issue #70); stored with the message, never mixed
+     *  into Reticulum's own hop count. */
+    private suspend fun handleIncoming(rawPacket: ByteArray, rssi: Int?, meshHops: Int?, kind: TransportKind) {
         val pkt = parsePacket(rawPacket) ?: run {
             // Symmetric to TcpInterface's tx-log: surface unparseable
             // bytes so we can wire-trace BLE/TCP issues. Truncate to
@@ -5208,7 +5211,7 @@ class ReticulumEngine(
             // duplicate arriving via a redundant path on the other
             // transport).
             linkKinds.getOrPut(sessionKey) { kind }
-            session.handlePacket(pkt, rssi)
+            session.handlePacket(pkt, rssi, meshHops)
             return
         }
 
@@ -5297,7 +5300,7 @@ class ReticulumEngine(
                 // it still means the reply has arrived.
                 announceHeard.tryEmit(pkt.destHash.toHex())
             }
-            PACKET_DATA     -> handleData(pkt, rssi, kind)
+            PACKET_DATA     -> handleData(pkt, rssi, meshHops, kind)
             PACKET_LINKREQ  -> handleLinkRequest(pkt, kind)
             else            -> _events.tryEmit(EngineEvent.Log("rx pkt type ${pkt.packetType} ctx=${pkt.context}"))
         }
@@ -5387,8 +5390,8 @@ class ReticulumEngine(
             crypto = crypto,
             sender = { pkt -> sendForLink(linkIdHex, pkt) },
             nowMs = nowMs,
-            onLxmfReceived = { plaintext, senderHash, rssi, hopCount, linkPeerHex ->
-                handleLinkLxmf(plaintext, senderHash, rssi, hopCount, linkPeerHex)
+            onLxmfReceived = { plaintext, senderHash, rssi, meshHops, hopCount, linkPeerHex ->
+                handleLinkLxmf(plaintext, senderHash, rssi, meshHops, hopCount, linkPeerHex)
             },
             onClose = { closedHex, reason ->
                 sessionsLock.withLock { activeSessions.remove(closedHex)?.dispose() }
@@ -5492,6 +5495,7 @@ class ReticulumEngine(
         linkPlaintext: ByteArray,
         senderDestHashHex: String,
         rssi: Int?,
+        meshHops: Int?,
         hopCount: Int?,
         linkPeerDestHashHex: String?,
     ) {
@@ -5645,6 +5649,7 @@ class ReticulumEngine(
             rawPacket = boundStoredRawPacket(if (isUnverified) linkPlaintext else null),
             rssi = rssi,
             hopCount = hopCount,
+            meshHops = meshHops,
             messageId = messageIdHex,
             replyToMessageId = replyToMessageId,
             arrivedViaDest = arrivedViaDest,
@@ -6306,7 +6311,7 @@ class ReticulumEngine(
         true
     }
 
-    private suspend fun handleData(pkt: io.github.thatsfguy.reticulum.protocol.Packet, rssi: Int?, kind: TransportKind) {
+    private suspend fun handleData(pkt: io.github.thatsfguy.reticulum.protocol.Packet, rssi: Int?, meshHops: Int?, kind: TransportKind) {
         val ourDest = ourDestHash()
 
         // Path-request handling. Peers send a path? before sending us
@@ -6514,6 +6519,7 @@ class ReticulumEngine(
             rawPacket = boundStoredRawPacket(if (isUnverified) plaintext else null),
             rssi = rssi,
             hopCount = pkt.hops,
+            meshHops = meshHops,
             messageId = messageIdHex,
             replyToMessageId = replyToMessageId,
             // v1.1.39 — opportunistic-path twin of the link path's

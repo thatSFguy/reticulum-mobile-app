@@ -19,7 +19,7 @@ import java.io.File
         RrcRoomEntity::class,
         RrcMessageEntity::class,
     ],
-    version = 24,
+    version = 25,
     exportSchema = true,
 )
 internal abstract class ReticulumDatabase : RoomDatabase() {
@@ -487,6 +487,17 @@ internal abstract class ReticulumDatabase : RoomDatabase() {
          * the current ratchet and the rotation clock are not read or
          * written here. Covered by RatchetRingMigrationTest.
          */
+        /**
+         * v24 → v25: `messages.meshHops`, the LoRa hop count an ALN node
+         * reports in KISS command 0xE1 (issue #70). Nullable, no
+         * backfill: older rows simply have no count.
+         */
+        internal val MIGRATION_24_25 = object : Migration(24, 25) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN meshHops INTEGER")
+            }
+        }
+
         internal val MIGRATION_23_24 = object : Migration(23, 24) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE identity ADD COLUMN ratchetRing BLOB")
@@ -648,6 +659,7 @@ internal abstract class ReticulumDatabase : RoomDatabase() {
                     MIGRATION_21_22,
                     MIGRATION_22_23,
                     MIGRATION_23_24,
+                    MIGRATION_24_25,
                 )
                 // Pre-v6 alpha installs are still wiped on schema mismatch.
                 // From v6 forward we add real migrations so users keep their

@@ -31,6 +31,14 @@ const val CMD_DETECT      = 0x08
 const val CMD_READY       = 0x0F
 const val CMD_STAT_RSSI   = 0x23
 const val CMD_STAT_SNR    = 0x24
+/** LoRa hops a received packet took inside an agnostic-LoRa-Net mesh, 1
+ *  byte, 1..16 (1 = heard from its origin). ALN's own command, sent ahead
+ *  of CMD_DATA like RSSI/SNR, and only when the count is known. Unused by
+ *  RNode firmware and by RNS 1.6.2 (whose nearest value is RNodeMulti's
+ *  0xE0 data channel 10, which this app never speaks). Issue #70. */
+const val CMD_MESH_HOPS   = 0xE1
+/** Largest mesh hop count an ALN node reports. */
+const val MESH_HOPS_MAX   = 16
 const val CMD_STAT_BAT    = 0x27
 const val CMD_BLINK       = 0x30
 const val CMD_RANDOM      = 0x40
@@ -155,3 +163,42 @@ fun decodeRssi(b: Byte): Int = (b.toInt() and 0xFF) - 157
  * Decode an SNR byte from a CMD_STAT_SNR frame: signed Q6.2, divide by 4.
  */
 fun decodeSnr(b: Byte): Double = b.toInt() / 4.0
+
+/**
+ * Decode a CMD_MESH_HOPS byte. Null for anything outside 1..[MESH_HOPS_MAX]:
+ * the byte comes from the radio, so a bad value is dropped, not shown.
+ */
+fun decodeMeshHops(b: Byte): Int? = (b.toInt() and 0xFF).takeIf { it in 1..MESH_HOPS_MAX }
+
+/**
+ * Pairs each received packet with the sidecar frames an RNode sends just
+ * before it: CMD_STAT_RSSI, CMD_STAT_SNR and, from an ALN node,
+ * CMD_MESH_HOPS. Every value is cleared once a CMD_DATA frame takes it,
+ * so a value never carries over to a later packet whose sidecar left it
+ * out. Shared by every KISS radio transport (BLE, Bluetooth Classic,
+ * USB, iOS BLE). Not thread-safe; each transport feeds it from its one
+ * parser.
+ */
+class RadioSidecar {
+    private var rssi: Int? = null
+    private var snr: Double? = null
+    private var meshHops: Int? = null
+
+    /** Feed one KISS frame. Returns the packet with its sidecar values for
+     *  CMD_DATA, null for every other command. */
+    fun accept(cmd: Int, payload: ByteArray): IncomingPacket? {
+        when (cmd) {
+            CMD_STAT_RSSI -> if (payload.isNotEmpty()) rssi = decodeRssi(payload[0])
+            CMD_STAT_SNR -> if (payload.isNotEmpty()) snr = decodeSnr(payload[0])
+            CMD_MESH_HOPS -> meshHops = payload.firstOrNull()?.let(::decodeMeshHops)
+            CMD_DATA -> {
+                val packet = IncomingPacket(packet = payload, rssi = rssi, snr = snr, meshHops = meshHops)
+                rssi = null
+                snr = null
+                meshHops = null
+                return packet
+            }
+        }
+        return null
+    }
+}

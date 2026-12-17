@@ -65,15 +65,19 @@ data class IncomingPacket(
     val packet: ByteArray,
     val rssi: Int? = null,
     val snr: Double? = null,
+    /** LoRa hops inside an ALN mesh (KISS CMD_MESH_HOPS), null when the
+     *  radio didn't report one. Not Reticulum's hop count. */
+    val meshHops: Int? = null,
 ) {
     override fun equals(other: Any?): Boolean =
         other is IncomingPacket &&
         packet.contentEquals(other.packet) &&
         rssi == other.rssi &&
-        snr == other.snr
+        snr == other.snr &&
+        meshHops == other.meshHops
 
     override fun hashCode(): Int =
-        (packet.contentHashCode() * 31 + (rssi ?: 0)) * 31 + (snr?.hashCode() ?: 0)
+        ((packet.contentHashCode() * 31 + (rssi ?: 0)) * 31 + (snr?.hashCode() ?: 0)) * 31 + (meshHops ?: 0)
 }
 
 enum class TransportState { Disconnected, Connecting, Connected, Error }
