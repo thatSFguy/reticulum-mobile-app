@@ -1,0 +1,1 @@
+• Sent messages now show how their delivery receipt came back: signal and ALN mesh hops on the bubble, and in message info the receipt details, delivery time and round trip.
