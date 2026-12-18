@@ -5007,6 +5007,7 @@ class ReticulumEngine(
             // still holds it. If the proof then times out too, treat it
             // as dead rather than retrying on it (issue #69).
             val sendStartedAt = nowMs()
+            session.lastReceipt = null
             val quietBeforeSend = session.inboundIdleMs(sendStartedAt) > session.keepaliveIntervalMs()
 
             val effectiveDataTimeout = run {
@@ -5034,6 +5035,7 @@ class ReticulumEngine(
             }.getOrDefault(false)
 
             if (delivered) {
+                session.lastReceipt?.let { messageRepo.setReceipt(msgId, it.hops, it.rssi, it.meshHops) }
                 messageRepo.updateState(msgId, state = "delivered", attempts = attempt, lastAttempt = nowMs())
                 _events.tryEmit(EngineEvent.Log("msg #$msgId: ✓ delivered via link (attempt $attempt)"))
                 // Already cached above — the link stays warm for follow-ups.
@@ -5300,6 +5302,7 @@ class ReticulumEngine(
                 // even when delivery genuinely happened.
                 if (msg.packetHash != null && msg.packetHash.length == 32) {
                     // Legacy row — accept without verification.
+                    messageRepo.setReceipt(msg.id, pkt.hops, rssi, meshHops)
                     messageRepo.updateState(msg.id, state = "delivered", lastAttempt = nowMs())
                     _events.tryEmit(EngineEvent.Log(
                         "✓ delivered msg #${msg.id} (proof for $sessionKey, legacy row — sig not verified)"
@@ -5307,6 +5310,8 @@ class ReticulumEngine(
                 }
                 return
             }
+            // The receipt's readings first: the UI redraws on the state change.
+            messageRepo.setReceipt(msg.id, pkt.hops, rssi, meshHops)
             messageRepo.updateState(msg.id, state = "delivered", lastAttempt = nowMs())
             _events.tryEmit(EngineEvent.Log("✓ delivered msg #${msg.id} (proof for $sessionKey, sig verified)"))
             return

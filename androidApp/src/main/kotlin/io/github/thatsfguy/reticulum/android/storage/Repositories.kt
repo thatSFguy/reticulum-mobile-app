@@ -573,6 +573,8 @@ private class MessageRepoImpl(private val dao: MessageDao) : MessageRepository {
         if (changed) dao.setReactionsJson(row.id, newJson)
         return true
     }
+    override suspend fun setReceipt(id: Long, hopCount: Int?, rssi: Int?, meshHops: Int?) =
+        dao.setReceipt(id, hopCount, rssi, meshHops)
     override suspend fun deleteForContact(contactHash: String)    = dao.deleteForContact(contactHash)
     override suspend fun deleteById(id: Long)                     = dao.deleteById(id)
     override suspend fun updateState(

@@ -344,6 +344,13 @@ interface MessageRepository {
         senderHex: String,
     ): Boolean
 
+    /** Record the link-quality readings of the delivery proof (receipt)
+     *  on outgoing row [id]: Reticulum [hopCount], [rssi] and ALN
+     *  [meshHops] as the proof arrived. On outgoing rows these columns
+     *  describe the receipt, not the message, and stay null until one
+     *  arrives (or when it came over TCP). */
+    suspend fun setReceipt(id: Long, hopCount: Int?, rssi: Int?, meshHops: Int?)
+
     suspend fun updateState(
         id: Long,
         state: String? = null,

@@ -430,6 +430,9 @@ internal interface MessageDao {
         packetHash: String?,
     )
 
+    @Query("UPDATE messages SET hopCount = :hopCount, rssi = :rssi, meshHops = :meshHops WHERE id = :id")
+    suspend fun setReceipt(id: Long, hopCount: Int?, rssi: Int?, meshHops: Int?)
+
     @Query("DELETE FROM messages WHERE contactHash = :contactHash")
     suspend fun deleteForContact(contactHash: String)
 

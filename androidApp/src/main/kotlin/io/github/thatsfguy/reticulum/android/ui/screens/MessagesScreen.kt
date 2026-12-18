@@ -2193,28 +2193,15 @@ private fun MessageBubble(
                         }
                     }
                 }
-                // Per-message link metadata on incoming bubbles. RSSI is
-                // null when the message arrived via TCP (rnsd doesn't
-                // carry radio metrics) or before v0.1.85 (column was
-                // populated only opportunistically). hopCount is null
-                // for messages saved before the v8 migration.
-                if (!outgoing && (msg.rssi != null || msg.hopCount != null || msg.meshHops != null)) {
-                    val parts = buildList {
-                        msg.rssi?.let { add("$it dBm") }
-                        // ALN mesh hops (issue #70). Reticulum sees the
-                        // mesh as one link, so its own count reads 0 and
-                        // is dropped in favour of the mesh count; any
-                        // Reticulum hops beyond the mesh still show.
-                        msg.meshHops?.let {
-                            add("$it mesh hop${if (it != 1) "s" else ""}")
-                        }
-                        msg.hopCount?.takeUnless { msg.meshHops != null && it == 0 }?.let {
-                            add("$it hop${if (it != 1) "s" else ""}")
-                        }
-                    }
+                // Link metadata: on incoming bubbles, how the message
+                // arrived; on delivered outgoing bubbles, how its receipt
+                // (delivery proof) came back. Null over TCP (no radio
+                // metrics) and on rows saved before the columns existed.
+                val quality = linkQuality(msg)
+                if (quality != null && (!outgoing || msg.state == "delivered")) {
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        "· " + parts.joinToString(" · "),
+                        "· $quality",
                         style = MaterialTheme.typography.bodySmall,
                         color = fg.copy(alpha = 0.55f),
                     )
@@ -2608,6 +2595,35 @@ private fun stateGlyph(state: String?): String = when (state) {
 // implementation instead of rendering peer text as inert plain Text.
 // The audit-L8 http confirmation below is still the caller's job.
 
+/** "-63 dBm · 2 mesh hops · 1 hop", or null when nothing is known.
+ *  ALN mesh hops (issue #70): Reticulum sees the mesh as one link, so
+ *  its own count reads 0 and is dropped in favour of the mesh count;
+ *  Reticulum hops beyond the mesh still show. */
+internal fun linkQuality(msg: StoredMessage): String? {
+    val parts = buildList {
+        msg.rssi?.let { add("$it dBm") }
+        msg.meshHops?.let { add("$it mesh hop${if (it != 1) "s" else ""}") }
+        msg.hopCount?.takeUnless { msg.meshHops != null && it == 0 }?.let {
+            add("$it hop${if (it != 1) "s" else ""}")
+        }
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+}
+
+/** Send to receipt for a delivered outgoing message, or null. A
+ *  delivered row's lastAttempt is set when the receipt arrives. */
+internal fun roundTripText(msg: StoredMessage): String? {
+    if (msg.direction != "outgoing" || msg.state != "delivered") return null
+    val ms = msg.lastAttempt - msg.timestamp
+    if (ms < 0) return null
+    return when {
+        ms < 10_000L -> "%.1f s".format(java.util.Locale.ROOT, ms / 1000.0)
+        ms < 60_000L -> "${ms / 1000} s"
+        ms < 3_600_000L -> "${ms / 60_000} min ${(ms / 1000) % 60} s"
+        else -> "${ms / 3_600_000} h ${(ms / 60_000) % 60} min"
+    }
+}
+
 /** Bottom sheet of a single message's metadata (issue #23 — "message
  *  info", à la Columba). Shows direction, time, delivery state, link
  *  metadata (RSSI/hops), and identifiers. Rows with no value are hidden. */
@@ -2629,10 +2645,16 @@ private fun MessageInfoSheet(msg: StoredMessage, onDismiss: () -> Unit) {
             InfoRow("Direction", if (msg.direction == "outgoing") "Sent" else "Received")
             InfoRow("Time", df.format(java.util.Date(msg.timestamp)))
             InfoRow("State", msg.state)
-            InfoRow("RSSI", msg.rssi?.let { "$it dBm" })
-            InfoRow("Hops", msg.hopCount?.toString())
-            InfoRow("Mesh hops", msg.meshHops?.toString())
+            // On an outgoing row these describe the receipt.
+            val receipt = if (msg.direction == "outgoing") "Receipt " else ""
+            InfoRow("${receipt}RSSI", msg.rssi?.let { "$it dBm" })
+            InfoRow(if (receipt.isEmpty()) "Hops" else "Receipt hops", msg.hopCount?.toString())
+            InfoRow(if (receipt.isEmpty()) "Mesh hops" else "Receipt mesh hops", msg.meshHops?.toString())
             if (msg.direction == "outgoing") {
+                if (msg.state == "delivered") {
+                    InfoRow("Delivered", df.format(java.util.Date(msg.lastAttempt)))
+                }
+                InfoRow("Round trip", roundTripText(msg))
                 InfoRow("Attempts", msg.attempts.takeIf { it > 0 }?.toString())
                 InfoRow("Last error", msg.lastError)
             }

@@ -689,6 +689,16 @@ private class IosMessageRepo(
         onChange()
     }
 
+    override suspend fun setReceipt(id: Long, hopCount: Int?, rssi: Int?, meshHops: Int?) {
+        q.setMessageReceipt(
+            hopCount = hopCount?.toLong(),
+            rssi = rssi?.toLong(),
+            meshHops = meshHops?.toLong(),
+            id = id,
+        )
+        onChange()
+    }
+
     override suspend fun deleteForContact(contactHash: String) {
         q.deleteMessagesForContact(contactHash)
         onChange()

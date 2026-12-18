@@ -18,6 +18,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertFalse
+import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -99,6 +100,17 @@ class LinkSessionProofTest {
 
         // Suppress unused warning
         @Suppress("UNUSED_EXPRESSION") dataPacketRaw
+    }
+
+    @Test fun deliveryProof_recordsHowTheReceiptArrived() = runTest {
+        val (session, bob, _, fullHash) = setupLinkAndSendData(this)
+        val proofPkt = parsePacket(buildProofPacket(session.link.linkId!!, fullHash + bob.sign(fullHash)))
+        assertNotNull(proofPkt)
+        session.handlePacket(proofPkt, rssi = -71, meshHops = 3)
+        advanceTimeBy(500)
+
+        assertTrue(sendResult.getCompleted())
+        assertEquals(LinkSession.Receipt(hops = 0, rssi = -71, meshHops = 3), session.lastReceipt)
     }
 
     /**

@@ -379,6 +379,11 @@ SET state       = COALESCE(:state,       state),
     packetHash  = COALESCE(:packetHash,  packetHash)
 WHERE id = :id;
 
+setMessageReceipt:
+UPDATE messages
+SET hopCount = :hopCount, rssi = :rssi, meshHops = :meshHops
+WHERE id = :id;
+
 deleteMessagesForContact:
 DELETE FROM messages
 WHERE contactHash = ?;

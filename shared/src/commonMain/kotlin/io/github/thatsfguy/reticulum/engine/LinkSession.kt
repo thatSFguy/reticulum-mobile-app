@@ -125,6 +125,16 @@ class LinkSession internal constructor(
     private val tokenCrypto = TokenCrypto(crypto)
 
     private var proofDeferred: CompletableDeferred<ProofResult>? = null
+
+    /** How the most recent delivery proof (link DATA proof or resource
+     *  PRF) arrived: Reticulum hops, RSSI and ALN mesh hops. The engine
+     *  clears it before a send and saves it on the message once
+     *  delivered. One message is in flight per link, so it is not
+     *  mixed up between messages. */
+    @kotlin.concurrent.Volatile
+    var lastReceipt: Receipt? = null
+
+    data class Receipt(val hops: Int, val rssi: Int?, val meshHops: Int?)
     private var responseDeferred: CompletableDeferred<ByteArray>? = null
 
     /** Outstanding per-packet proof awaiters keyed by the **hex of the
@@ -1617,10 +1627,12 @@ class LinkSession internal constructor(
         if (pkt.packetType == PACKET_PROOF) {
             when (pkt.context) {
                 io.github.thatsfguy.reticulum.protocol.CTX_NONE -> {
+                    lastReceipt = Receipt(pkt.hops, rssi, meshHops)
                     handleDataProof(pkt)
                     return
                 }
                 CTX_RESOURCE_PRF -> {
+                    lastReceipt = Receipt(pkt.hops, rssi, meshHops)
                     handleResourcePrf(pkt)
                     return
                 }

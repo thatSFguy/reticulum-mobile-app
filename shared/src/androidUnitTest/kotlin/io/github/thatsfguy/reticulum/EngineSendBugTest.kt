@@ -1084,6 +1084,9 @@ internal class InMemoryMsgRepo : MessageRepository {
         if (changed) rows[row.id] = row.copy(reactionsJson = newJson)
         return true
     }
+    override suspend fun setReceipt(id: Long, hopCount: Int?, rssi: Int?, meshHops: Int?) {
+        rows[id]?.let { rows[id] = it.copy(hopCount = hopCount, rssi = rssi, meshHops = meshHops) }
+    }
     override suspend fun updateState(
         id: Long, state: String?, attempts: Int?, lastAttempt: Long?,
         lastError: String?, packetHash: String?,
