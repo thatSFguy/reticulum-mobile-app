@@ -64,6 +64,12 @@ enum ImageCompress {
         case "SMALL":
             return [Step(maxDim: 1024, quality: 0.70), Step(maxDim: 768, quality: 0.55),
                     Step(maxDim: 640, quality: 0.45), Step(maxDim: 512, quality: 0.35)]
+        case "MINI":
+            return [Step(maxDim: 384, quality: 0.50), Step(maxDim: 320, quality: 0.40),
+                    Step(maxDim: 256, quality: 0.30), Step(maxDim: 224, quality: 0.20)]
+        case "TINY":
+            return [Step(maxDim: 256, quality: 0.40), Step(maxDim: 224, quality: 0.30),
+                    Step(maxDim: 192, quality: 0.25), Step(maxDim: 160, quality: 0.20)]
         default: // MICRO
             return [Step(maxDim: 512, quality: 0.60), Step(maxDim: 512, quality: 0.40),
                     Step(maxDim: 384, quality: 0.25)]

@@ -202,6 +202,12 @@ struct ConversationView: View {
                 pendingFileSize: pendingFileBytes?.count ?? 0,
                 compressing: compressing,
                 imageError: imageError,
+                slowWarning: (pendingImage?.count ?? pendingFileBytes?.count).flatMap { size in
+                    IosEngineFactoryKt.slowAttachmentWarning(
+                        engine: store.engine, dest: contact,
+                        messages: observer.messages, bytes: Int32(size),
+                    )
+                },
                 onClear: {
                     pendingImage = nil
                     pendingFileBytes = nil
@@ -444,22 +450,28 @@ struct ConversationView: View {
                 }
             }
         }
-        // Resolution-tier chooser — Full / Medium / Small / Micro. The
-        // tier list comes from Kotlin so the Swift side never has to
+        // Resolution-tier chooser — Full … Tiny, filtered to the route.
+        // The tier list comes from Kotlin so the Swift side never has to
         // name the bridged enum's entries.
         .confirmationDialog(
             "Image quality",
             isPresented: $showTierChooser,
             titleVisibility: .visible
         ) {
-            ForEach(Array(IosEngineFactoryKt.imageResolutionTiers().enumerated()), id: \.offset) { _, tier in
-                Button("\(tier.label) — up to \(tierBudgetLabel(tier))") {
-                    compressPendingPhoto(tier: tier)
+            // Only the tiers the route can carry in about a minute;
+            // the smallest is always offered (SendTimeEstimate).
+            ForEach(Array(IosEngineFactoryKt.imageTierOptions(
+                engine: store.engine, dest: contact, messages: observer.messages,
+            ).enumerated()), id: \.offset) { _, option in
+                Button(option.caption) {
+                    compressPendingPhoto(tier: option.tier)
                 }
             }
             Button("Cancel", role: .cancel) { pendingPhotoData = nil }
         } message: {
-            Text("Larger sizes look better but take far longer over a LoRa link — Micro is the radio-friendly choice.")
+            Text(IosEngineFactoryKt.imageTierChooserMessage(
+                engine: store.engine, dest: contact, messages: observer.messages,
+            ))
         }
     }
 
@@ -513,7 +525,24 @@ private struct ImageAttachmentRow: View {
     let pendingFileSize: Int
     let compressing: Bool
     let imageError: String?
+    /// "~4 min over LoRa, 3 hops" when the attachment is slow on this route.
+    let slowWarning: String?
     let onClear: () -> Void
+
+    /// The attachment caption, with the slow-route warning under it.
+    private func caption(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(text)
+                .font(.caption)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if let warning = slowWarning {
+                Text(warning)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
 
     var body: some View {
         if compressing {
@@ -532,8 +561,7 @@ private struct ImageAttachmentRow: View {
                         .frame(width: 48, height: 48)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
-                Text("\(bytes.count / 1024) KB image attached")
-                    .font(.caption)
+                caption("\(bytes.count / 1024) KB image attached")
                 Spacer()
                 Button(action: onClear) {
                     Image(systemName: "xmark.circle.fill")
@@ -544,10 +572,7 @@ private struct ImageAttachmentRow: View {
         } else if let fileName = pendingFileName {
             HStack(spacing: 10) {
                 Image(systemName: "doc")
-                Text("\(fileName) · \(fileSizeLabel(pendingFileSize))")
-                    .font(.caption)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                caption("\(fileName) · \(fileSizeLabel(pendingFileSize))")
                 Spacer()
                 Button(action: onClear) {
                     Image(systemName: "xmark.circle.fill")
@@ -574,12 +599,6 @@ private struct ImageAttachmentRow: View {
 /// 4 MB — mirrors the engine's `INBOUND_ATTACHMENT_MAX_BYTES` receive
 /// ceiling. A file past this our own receiver would drop.
 private let fileAttachMaxBytes: Int = 4 * 1024 * 1024
-
-/// Human "N MB" / "N KB" label for an image tier's byte budget.
-private func tierBudgetLabel(_ tier: ImageResolutionTier) -> String {
-    let b = Int(tier.byteBudget)
-    return b >= 1024 * 1024 ? "\(b / (1024 * 1024)) MB" : "\(b / 1024) KB"
-}
 
 /// Compact human size for a file-attachment chip — "938 B" / "204 KB".
 private func fileSizeLabel(_ bytes: Int) -> String {

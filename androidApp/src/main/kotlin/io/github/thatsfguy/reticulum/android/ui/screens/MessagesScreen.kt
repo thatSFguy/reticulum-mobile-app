@@ -63,6 +63,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Color
@@ -102,6 +103,8 @@ import io.github.thatsfguy.reticulum.android.ui.linkify
 import io.github.thatsfguy.reticulum.android.ui.UnreadPill
 import io.github.thatsfguy.reticulum.engine.AudioMode
 import io.github.thatsfguy.reticulum.engine.ImageResolutionTier
+import io.github.thatsfguy.reticulum.engine.SendPipe
+import io.github.thatsfguy.reticulum.engine.SendTimeEstimate
 import io.github.thatsfguy.reticulum.store.StoredDestination
 import io.github.thatsfguy.reticulum.store.StoredMessage
 import io.github.thatsfguy.reticulum.util.avatarColors
@@ -979,24 +982,28 @@ private fun ConversationView(viewModel: ReticulumViewModel, dest: StoredDestinat
         // the user picks Full / Medium / Small / Micro before the
         // compress runs.
         pendingPhotoUri?.let { photoUri ->
+            // The route this conversation's sends take, read once when
+            // the chooser opens: null on TCP (every tier offered).
+            val pipe = remember(photoUri) { sendPipeFor(viewModel, dest, messages) }
             androidx.compose.material3.AlertDialog(
                 onDismissRequest = { pendingPhotoUri = null; discardCameraPhoto() },
                 title = { Text("Image quality") },
                 text = {
                     Column {
                         Text(
-                            "Larger sizes look better but take far longer over a " +
-                                "LoRa link — Micro is the radio-friendly choice.",
+                            SendTimeEstimate.chooserMessage(pipe),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(Modifier.height(8.dp))
                         ImageResolutionTier.entries.forEach { tier ->
+                            val allowed = SendTimeEstimate.tierAllowed(tier, pipe)
                             Row(
                                 Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
+                                    .alpha(if (allowed) 1f else 0.38f)
+                                    .clickable(enabled = allowed) {
                                         pendingPhotoUri = null
                                         compressing = true
                                         imageError = null
@@ -1026,7 +1033,7 @@ private fun ConversationView(viewModel: ReticulumViewModel, dest: StoredDestinat
                                 Column {
                                     Text(tier.label, style = MaterialTheme.typography.bodyLarge)
                                     Text(
-                                        "up to ${tierBudgetLabel(tier)}",
+                                        SendTimeEstimate.tierCaption(tier, pipe),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -1047,12 +1054,20 @@ private fun ConversationView(viewModel: ReticulumViewModel, dest: StoredDestinat
             )
         }
 
+        // Warn when what's attached would take over a minute on this
+        // route. Not a refusal: a file can't be shrunk, and the user may
+        // want to send it anyway.
+        val attachedSize = pendingImage?.size ?: pendingFileBytes?.size
+        val slowWarning = remember(attachedSize, dest.hash) {
+            attachedSize?.let { SendTimeEstimate.slowWarning(it, sendPipeFor(viewModel, dest, messages)) }
+        }
         ImageAttachmentRow(
             pendingImage = pendingImage,
             pendingFileName = pendingFileName,
             pendingFileSize = pendingFileBytes?.size ?: 0,
             compressing = compressing,
             imageError = imageError,
+            slowWarning = slowWarning,
             onClear = {
                 pendingImage = null
                 pendingFileBytes = null
@@ -1277,11 +1292,13 @@ internal fun transferReadout(
  *  app re-states it). A file past this our own receiver would drop. */
 private const val FILE_ATTACH_MAX_BYTES: Int = 4 * 1024 * 1024
 
-/** Human "N MB" / "N KB" label for an image tier's byte budget. */
-private fun tierBudgetLabel(tier: ImageResolutionTier): String {
-    val b = tier.byteBudget
-    return if (b >= 1024 * 1024) "${b / (1024 * 1024)} MB" else "${b / 1024} KB"
-}
+/** The slow route a send to [dest] would take, or null over TCP / with
+ *  nothing attached. See [SendTimeEstimate.pipeFor]. */
+private fun sendPipeFor(
+    viewModel: ReticulumViewModel,
+    dest: StoredDestination,
+    messages: List<StoredMessage>,
+): SendPipe? = viewModel.service.value?.sendPipe(dest, messages)
 
 /** Storage Access Framework display name for [uri], or "attachment"
  *  when the provider doesn't supply one. */
@@ -2444,8 +2461,29 @@ private fun ImageAttachmentRow(
     pendingFileSize: Int,
     compressing: Boolean,
     imageError: String?,
+    slowWarning: String?,
     onClear: () -> Unit,
 ) {
+    // "~4 min over LoRa, 3 hops" under the attachment name, in the
+    // error colour: the user sees the cost before pressing Send.
+    @Composable
+    fun Caption(text: String, modifier: Modifier) {
+        Column(modifier) {
+            Text(
+                text,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
+            if (slowWarning != null) {
+                Text(
+                    slowWarning,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+    }
     when {
         compressing -> {
             Row(
@@ -2467,12 +2505,9 @@ private fun ImageAttachmentRow(
             ) {
                 Text("📎", style = MaterialTheme.typography.bodyLarge)
                 Spacer(Modifier.width(8.dp))
-                Text(
+                Caption(
                     "$pendingFileName · ${fileSizeLabel(pendingFileSize)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    Modifier.weight(1f),
                 )
                 IconButton(onClick = onClear) {
                     Icon(
@@ -2504,11 +2539,7 @@ private fun ImageAttachmentRow(
                     )
                     Spacer(Modifier.width(10.dp))
                 }
-                Text(
-                    "${pendingImage.size / 1024} KB image attached",
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.weight(1f),
-                )
+                Caption("${pendingImage.size / 1024} KB image attached", Modifier.weight(1f))
                 IconButton(onClick = onClear) {
                     Icon(
                         Icons.Default.Clear,

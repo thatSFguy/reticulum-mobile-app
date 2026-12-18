@@ -913,6 +913,10 @@ class ReticulumService : Service() {
 
     suspend fun myIdentityCard(): IdentityCard.Payload = engine.myIdentityCard()
 
+    /** See [io.github.thatsfguy.reticulum.engine.SendTimeEstimate.pipeFor]. */
+    fun sendPipe(dest: StoredDestination, messages: List<io.github.thatsfguy.reticulum.store.StoredMessage>) =
+        io.github.thatsfguy.reticulum.engine.SendTimeEstimate.pipeFor(engine, dest, messages)
+
     suspend fun applyIdentityCardJson(json: String): StoredDestination =
         engine.applyIdentityCard(IdentityCard.decode(json))
 

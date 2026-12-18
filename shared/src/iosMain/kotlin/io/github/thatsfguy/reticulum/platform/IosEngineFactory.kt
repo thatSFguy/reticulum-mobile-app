@@ -248,6 +248,54 @@ fun knownTcpNodes(): List<TcpNode> =
 fun imageResolutionTiers(): List<io.github.thatsfguy.reticulum.engine.ImageResolutionTier> =
     io.github.thatsfguy.reticulum.engine.ImageResolutionTier.entries
 
+/**
+ * One row of the iOS image-tier chooser on the route to [dest]: the
+ * tiers [SendTimeEstimate.tierAllowed] offers, each with its caption.
+ * A SwiftUI confirmationDialog can't grey a button out, so tiers too
+ * slow for the route are left out instead.
+ */
+data class ImageTierOption(
+    val tier: io.github.thatsfguy.reticulum.engine.ImageResolutionTier,
+    val caption: String,
+)
+
+fun imageTierOptions(
+    engine: ReticulumEngine,
+    dest: io.github.thatsfguy.reticulum.store.StoredDestination,
+    messages: List<io.github.thatsfguy.reticulum.store.StoredMessage>,
+): List<ImageTierOption> {
+    val est = io.github.thatsfguy.reticulum.engine.SendTimeEstimate
+    val pipe = est.pipeFor(engine, dest, messages)
+    return io.github.thatsfguy.reticulum.engine.ImageResolutionTier.entries
+        .filter { est.tierAllowed(it, pipe) }
+        .map { ImageTierOption(it, "${it.label} — ${est.tierCaption(it, pipe)}") }
+}
+
+/** The chooser's explanation line for the route to [dest]. */
+fun imageTierChooserMessage(
+    engine: ReticulumEngine,
+    dest: io.github.thatsfguy.reticulum.store.StoredDestination,
+    messages: List<io.github.thatsfguy.reticulum.store.StoredMessage>,
+): String {
+    val est = io.github.thatsfguy.reticulum.engine.SendTimeEstimate
+    val pipe = est.pipeFor(engine, dest, messages)
+    return if (pipe == null) est.chooserMessage(null)
+    else "Over LoRa, ${est.hopsLabel(pipe.hops)}: sizes that would take more than a minute " +
+        "are hidden. Times are airtime only."
+}
+
+/** "~4 min over LoRa, 3 hops" when an attachment of [bytes] would be
+ *  slow on the route to [dest], else null. */
+fun slowAttachmentWarning(
+    engine: ReticulumEngine,
+    dest: io.github.thatsfguy.reticulum.store.StoredDestination,
+    messages: List<io.github.thatsfguy.reticulum.store.StoredMessage>,
+    bytes: Int,
+): String? {
+    val est = io.github.thatsfguy.reticulum.engine.SendTimeEstimate
+    return est.slowWarning(bytes, est.pipeFor(engine, dest, messages))
+}
+
 /** Pick one entry at uniform random — for a fresh-install seed. */
 fun pickRandomTcpNode(): TcpNode =
     io.github.thatsfguy.reticulum.transport.KnownTcpNodes.pickRandom()

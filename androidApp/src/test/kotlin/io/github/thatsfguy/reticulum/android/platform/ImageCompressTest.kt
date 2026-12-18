@@ -75,6 +75,18 @@ class ImageCompressTest {
      * physically can't compress, which doesn't exist for realistic
      * dimensions.
      */
+    /** The LoRa tiers below Micro still fit worst-case input: a
+     *  noise photo lands within budget rather than being refused. */
+    @Test fun `mini and tiny fit incompressible noise`() {
+        val bmp = noiseBitmap(width = 4032, height = 3024, seed = 0xC0FFEEL)
+        for (tier in listOf(ImageResolutionTier.MINI, ImageResolutionTier.TINY)) {
+            val bytes = ImageCompress.compressBitmap(bmp, tier)
+            assertNotNull(bytes, "$tier refused noise")
+            assertTrue(bytes.size <= tier.byteBudget, "$tier: ${bytes.size} > ${tier.byteBudget}")
+            assertNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size), "$tier output not a JPEG")
+        }
+    }
+
     @Test fun `incompressible 4032x3024 noise decays to step 3`() {
         val bmp = noiseBitmap(width = 4032, height = 3024, seed = 0xC0FFEEL)
         val bytes = ImageCompress.compressBitmap(bmp, ImageResolutionTier.MICRO)

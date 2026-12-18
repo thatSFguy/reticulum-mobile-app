@@ -18,8 +18,10 @@ import java.io.ByteArrayOutputStream
  * rung whose JPEG lands within budget, else refuses.
  *
  * Tiers run from `FULL` (≤ 4 MB, a high-quality near-full-res JPEG,
- * a TCP-path luxury) down to `MICRO` (≤ 20 KB, the original LoRa-safe
- * tier — a 20 KB Resource is ~4 s of airtime at SF7). Every rung
+ * a TCP-path luxury) down to `TINY` (≤ 5 KB, a rough thumbnail for
+ * multi-hop LoRa). A 20 KB `MICRO` image is about 1½ minutes of
+ * airtime per hop at the default SF10 / 250 kHz; the chooser greys out
+ * tiers `SendTimeEstimate` says are too slow for the route. Every rung
  * bakes EXIF orientation into the pixels and emits no EXIF, so a
  * camera capture isn't shown rotated and no GPS tag leaks.
  *
@@ -44,6 +46,12 @@ object ImageCompress {
         )
         ImageResolutionTier.MICRO -> listOf(
             Step(512, 60), Step(512, 40), Step(384, 25),
+        )
+        ImageResolutionTier.MINI -> listOf(
+            Step(384, 50), Step(320, 40), Step(256, 30), Step(224, 20),
+        )
+        ImageResolutionTier.TINY -> listOf(
+            Step(256, 40), Step(224, 30), Step(192, 25), Step(160, 20),
         )
     }
 

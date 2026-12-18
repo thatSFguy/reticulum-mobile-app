@@ -222,6 +222,33 @@ class TransportAffinityTest {
 
     // ---- shared fixture ---------------------------------------------------
 
+    // ---- sendPipe: what the image-tier chooser and file warning see ----
+
+    @Test fun `sendPipe is null for a destination reached over TCP`() = runTest {
+        val (engine, tcp, ble) = newEngineWithTwoTransports()
+        engine.forTest_setDestAffinity(testDestHashHex, ReticulumEngine.TransportKind.Tcp, hops = 4)
+        assertEquals(null, engine.sendPipe(testDestHashHex))
+        cleanup(engine, tcp, ble)
+    }
+
+    @Test fun `sendPipe reports the radio bitrate and hops over an RNode`() = runTest {
+        val (engine, tcp, ble) = newEngineWithTwoTransports()
+        engine.forTest_setDestAffinity(testDestHashHex, ReticulumEngine.TransportKind.Ble, hops = 3)
+        val pipe = engine.sendPipe(testDestHashHex, storedHops = 7)
+        assertTrue(pipe != null && pipe.bitrate in 1900.0..2000.0, "default SF10/250 kHz ~1953 bit/s, got $pipe")
+        assertEquals(3, pipe.hops, "affinity hops win over the stored row's")
+        assertEquals(5, engine.sendPipe(testDestHashHex, meshHops = 5)?.hops, "ALN mesh hops count when larger")
+        cleanup(engine, tcp, ble)
+    }
+
+    @Test fun `sendPipe with no affinity assumes the slowest attached interface`() = runTest {
+        val (engine, tcp, ble) = newEngineWithTwoTransports()
+        val pipe = engine.sendPipe(testDestHashHex, storedHops = 2)
+        assertTrue(pipe != null && pipe.bitrate < 10_000, "RNode attached alongside TCP: assume RF, got $pipe")
+        assertEquals(2, pipe.hops)
+        cleanup(engine, tcp, ble)
+    }
+
     private data class FixtureHandle(
         val engine: ReticulumEngine,
         val tcp: AffinityFakeTransport,

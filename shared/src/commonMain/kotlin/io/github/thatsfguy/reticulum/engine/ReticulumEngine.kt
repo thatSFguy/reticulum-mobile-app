@@ -2091,6 +2091,33 @@ class ReticulumEngine(
         return LxmfRetrySchedule.roundTripS(bitrateOf(kind))
     }
 
+    /**
+     * The slow route a send to [destHashHex] would take, or null when it
+     * would go over a fast interface (TCP) or no interface is attached.
+     * Drives [SendTimeEstimate]: the image-tier chooser and the slow-file
+     * warning.
+     *
+     * The interface is the one the destination's announces arrive on
+     * ([destAffinity]); with no affinity it is the slowest attached one,
+     * as upstream's `medium_path_timeout` assumes. Hops are the
+     * affinity's hop count (else [storedHops], the destination row's
+     * announce hops, which may have come over another interface), or
+     * [meshHops] (ALN mesh hops the UI last saw from this peer) when
+     * that is larger, and never below 1. Hops past the first are assumed to run
+     * at our radio's bitrate: on a single-frequency mesh they do.
+     *
+     * Called from the UI thread: reads the engine's maps without the
+     * engine's lock, which at worst returns a slightly stale answer.
+     */
+    fun sendPipe(destHashHex: String, storedHops: Int = 0, meshHops: Int? = null): SendPipe? = runCatching {
+        if (transports.isEmpty()) return@runCatching null
+        val affinity = destAffinity[destHashHex]?.takeIf { transports[it.kind] != null }
+        val bitrate = affinity?.let { bitrateOf(it.kind) } ?: lowestBitrate() ?: return@runCatching null
+        if (bitrate >= SendTimeEstimate.FAST_BITRATE) return@runCatching null
+        val hops = maxOf(1, affinity?.hops ?: storedHops, meshHops ?: 0)
+        SendPipe(bitrate, hops)
+    }.getOrNull()
+
     private fun lxmfPathDebounceS(): Double = LxmfRetrySchedule.pathRequestDebounceS(lowestBitrate())
 
     /** `LXMRouter.path_request_wait` plus jitter, in ms. */
