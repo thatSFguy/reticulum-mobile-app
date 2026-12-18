@@ -1,0 +1,2 @@
+• Images and files over LoRa: the image size chooser shows how long each size takes on the route and greys out sizes that would take over a minute. New Mini (10 KB) and Tiny (5 KB) sizes; a slow file or image gets a warning before you send it.
+• A large image or file over a slow multi-hop link is no longer cancelled while it is still arriving: the sender now gives up only when the receiver stops asking for parts.
