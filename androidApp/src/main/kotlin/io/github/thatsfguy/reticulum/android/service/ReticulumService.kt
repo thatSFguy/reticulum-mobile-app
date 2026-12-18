@@ -195,6 +195,8 @@ class ReticulumService : Service() {
             attachmentStore = attachmentStoreField,
         )
 
+        keepAwakeWhileTransferring()
+
         // Eagerly trim a bloated destinations table before the UI's
         // Flow observer subscribes. Pre-1.1.26 installs accumulated
         // rows without bound; combined with the BLOB columns
@@ -1108,7 +1110,33 @@ class ReticulumService : Service() {
         }
     }
 
+    /**
+     * Hold a partial wakelock while any Resource transfer is in progress
+     * (TransferKeepAwake). Its retry timers are coroutine delays, which
+     * stop while the CPU sleeps: with the screen off a lost part request
+     * was never re-asked (#71). Held only for the transfer; the timeout
+     * is a backstop in case a count is ever left behind.
+     */
+    private fun keepAwakeWhileTransferring() {
+        val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        val lock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "reticulum:transfer")
+            .apply { setReferenceCounted(false) }
+        transferWakeLock = lock
+        scope.launch {
+            io.github.thatsfguy.reticulum.engine.TransferKeepAwake.active.collect { n ->
+                if (n > 0) {
+                    lock.acquire(TRANSFER_WAKELOCK_MAX_MS)
+                } else if (lock.isHeld) {
+                    lock.release()
+                }
+            }
+        }
+    }
+
+    private var transferWakeLock: android.os.PowerManager.WakeLock? = null
+
     override fun onDestroy() {
+        runCatching { transferWakeLock?.takeIf { it.isHeld }?.release() }
         eventCollectorJob?.cancel()
         notificationUpdateJob?.cancel()
         runCatching { unregisterReceiver(usbReceiver) }
@@ -1371,6 +1399,11 @@ class ReticulumService : Service() {
     }
 
     companion object {
+        /** Backstop for the transfer wakelock: released when the last
+         *  transfer ends; this only bounds a count left behind by a bug.
+         *  Re-armed whenever a transfer starts. */
+        private const val TRANSFER_WAKELOCK_MAX_MS = 30 * 60_000L
+
         const val ACTION_CONNECT_BLE        = "io.github.thatsfguy.reticulum.CONNECT_BLE"
         const val ACTION_CONNECT_BTCLASSIC  = "io.github.thatsfguy.reticulum.CONNECT_BTCLASSIC"
         const val ACTION_CONNECT_TCP        = "io.github.thatsfguy.reticulum.CONNECT_TCP"

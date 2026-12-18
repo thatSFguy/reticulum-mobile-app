@@ -715,6 +715,9 @@ class LinkSession internal constructor(
         onProgress?.invoke(0, 0L, resourceTotalBytes)
 
         var delivered = false
+        // Keep the CPU awake while we wait: the ADV watchdog and the idle
+        // wait are delay()s, which stop while the phone sleeps (#71).
+        TransferKeepAwake.begin()
         try {
             advertiseSegment(0)
             val result = coroutineScope {
@@ -736,6 +739,7 @@ class LinkSession internal constructor(
             // count happened to be last seen. Skip on failure paths
             // — leaving the last partial percent visible is honest.
             if (delivered) onProgress?.invoke(100, resourceTotalBytes, resourceTotalBytes)
+            TransferKeepAwake.end()
             resourcePrfDeferred = null
             pendingResourceHash = null
             pendingExpectedProof = null

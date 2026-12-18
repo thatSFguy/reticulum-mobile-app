@@ -302,6 +302,18 @@ internal class LinkResourceReceiver(
         watchdogJob?.cancel()
         val scope = watchdogScope ?: return
         watchdogJob = scope.launch {
+            // Keep the CPU awake for as long as this watchdog runs, or
+            // its own delay() stops while the phone sleeps (#71).
+            TransferKeepAwake.begin()
+            try {
+                runWatchdog(res)
+            } finally {
+                TransferKeepAwake.end()
+            }
+        }
+    }
+
+    private suspend fun runWatchdog(res: Resource) {
             var lastProgress = res.progressMark
             var stalls = 0
             while (pending === res && !res.isComplete) {
@@ -354,7 +366,10 @@ internal class LinkResourceReceiver(
                 // window, the sender emits a smaller burst, and a
                 // lossy link converges to its sustainable rate.
                 res.onStallRetransmit()
-                val batch = res.retransmitBatch() ?: break
+                val batch = res.retransmitBatch() ?: run {
+                    logger("RESOURCE watchdog: nothing left to re-request — stopping")
+                    return
+                }
                 logger(
                     "→ RESOURCE_REQ retransmit (stall $stalls/$RESOURCE_MAX_STALLS, " +
                         (if (batch.exhausted) "HMU pull" else "${batch.mapHashes.size} parts") +
@@ -363,7 +378,6 @@ internal class LinkResourceReceiver(
                 runCatching { sendResourceReq(res, batch) }
                     .onFailure { logger("RESOURCE_REQ retransmit send failed: ${it.message}") }
             }
-        }
     }
 
     /** Process a CTX_RESOURCE chunk packet. On final-chunk arrival of the

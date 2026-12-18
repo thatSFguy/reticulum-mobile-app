@@ -477,6 +477,16 @@ class LinkSessionTest {
         assertEquals(false, send.await())
     }
 
+    @Test fun `an outbound transfer holds keep-awake until it ends`() = runTest {
+        val (session, _, _) = newActiveLinkSession()
+        val base = TransferKeepAwake.active.value
+        val send = async { session.sendResource(ByteArray(3_000), idleTimeoutMs = 10_000) }
+        testScheduler.runCurrent()
+        assertEquals(base + 1, TransferKeepAwake.active.value, "held while waiting on the receiver")
+        assertEquals(false, send.await())
+        assertEquals(base, TransferKeepAwake.active.value, "released when the send gives up")
+    }
+
     @Test fun `sender idle timeout follows upstream's formula`() {
         // rtt × 6 × 16 + 10 s grace + Σ(1..16) × 0.5 s = 68 s.
         assertEquals(78_000L, Resource.senderIdleTimeoutMs(0.0))

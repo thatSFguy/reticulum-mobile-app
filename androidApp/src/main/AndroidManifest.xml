@@ -51,6 +51,12 @@
          the app still works, it just reconnects more often. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- Partial wakelock held only while an image/file transfer is in
+         progress (TransferKeepAwake). A transfer's loss recovery runs on
+         timers that stop while the CPU sleeps; without this a lost part
+         request is never re-asked with the screen off (#71). -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <!--
         Auto Backup disabled. The Room DB stores the Reticulum identity
         (X25519 + Ed25519 + ratchet) as plain BLOB rows in the `identity`
