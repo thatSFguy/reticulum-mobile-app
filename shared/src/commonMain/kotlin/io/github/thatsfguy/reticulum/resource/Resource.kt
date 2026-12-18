@@ -1154,6 +1154,34 @@ class Resource internal constructor(
             (linkRttSeconds * TRAFFIC_TIMEOUT_FACTOR * 1000.0).toLong().coerceAtLeast(0L) +
                 PROCESSING_GRACE_MS
 
+        /** Upstream `Resource.MAX_RETRIES = 16`. */
+        const val SENDER_MAX_RETRIES = 16
+        /** Upstream `Resource.SENDER_GRACE_TIME = 10.0` s. */
+        const val SENDER_GRACE_MS = 10_000L
+        /** Upstream `Resource.PER_RETRY_DELAY = 0.5` s. */
+        const val SENDER_PER_RETRY_DELAY_MS = 500L
+
+        /**
+         * How long a sender waits with no RESOURCE_REQ before it gives up
+         * on a transfer. Upstream `Resource.__watchdog_job`, TRANSFERRING
+         * branch on the initiator (`RNS/Resource.py` →
+         * `max_wait = self.rtt * self.timeout_factor * self.max_retries
+         * + self.sender_grace_time + max_extra_wait`):
+         * `rtt × TRAFFIC_TIMEOUT_FACTOR × MAX_RETRIES + SENDER_GRACE_TIME
+         * + Σ(r+1)·PER_RETRY_DELAY` for r in 0 until MAX_RETRIES.
+         *
+         * Idle-based, measured from the last request, never a total for
+         * the whole transfer: SPEC §10 ("Do not measure the deadline from
+         * the first segment") — a total is unmeetable on a slow multi-hop
+         * link and kills a transfer that is still moving (#71).
+         */
+        fun senderIdleTimeoutMs(linkRttSeconds: Double): Long {
+            val extraWait = (1..SENDER_MAX_RETRIES).sumOf { it * SENDER_PER_RETRY_DELAY_MS }
+            val rttPart = (linkRttSeconds.coerceAtLeast(0.0) * TRAFFIC_TIMEOUT_FACTOR *
+                SENDER_MAX_RETRIES * 1000.0).toLong()
+            return rttPart + SENDER_GRACE_MS + extraWait
+        }
+
         /** §10.5 RESOURCE_REQ first-byte values. */
         const val HASHMAP_IS_NOT_EXHAUSTED = 0x00
         const val HASHMAP_IS_EXHAUSTED = 0xFF

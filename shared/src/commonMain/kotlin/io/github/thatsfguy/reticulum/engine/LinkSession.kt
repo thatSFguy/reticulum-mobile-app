@@ -170,7 +170,8 @@ class LinkSession internal constructor(
     private var reqSeenThisSegment = false
 
     /** Count of valid RESOURCE_REQs for our outbound Resource — the
-     *  progress signal a Resource-form REQUEST's idle wait watches. */
+     *  progress signal the sender's idle wait watches ([sendResource]
+     *  and the Resource-form REQUEST). */
     private var outboundActivity = 0L
 
     /** Cached chunks for the in-flight outbound Resource, indexed by
@@ -605,8 +606,14 @@ class LinkSession internal constructor(
 
     /**
      * Send a single-segment Resource (§10.2) carrying [plain] over this
-     * link and suspend until the receiver answers with CTX_RESOURCE_PRF
-     * or [timeoutMs] elapses.
+     * link and suspend until the receiver answers with CTX_RESOURCE_PRF,
+     * or until [idleTimeoutMs] passes with no RESOURCE_REQ from it.
+     *
+     * The wait is idle-based, like upstream's sender watchdog: every
+     * valid RESOURCE_REQ restarts it, so a slow transfer that is still
+     * moving is never cancelled for being slow (#71, SPEC §10 "Do not
+     * measure the deadline from the first segment"). A receiver that
+     * gives up sends RESOURCE_RCL, which ends the wait at once.
      *
      * Used by the engine to deliver LXMF messages whose body exceeds a
      * single packet's MDU — typically image attachments via
@@ -636,13 +643,13 @@ class LinkSession internal constructor(
      * effectively requesting the same set of chunks the old push loop
      * would have sent.
      *
-     * Returns true if PRF arrived within [timeoutMs], false on timeout
+     * Returns true if PRF arrived, false on an idle timeout, a cancel,
      * or if any send threw. False does not necessarily mean the
      * receiver didn't get it — just that we have no confirmation.
      */
     suspend fun sendResource(
         plain: ByteArray,
-        timeoutMs: Long,
+        idleTimeoutMs: Long,
         /** Optional progress sink. Percent is monotonic 0..100 (see
          *  [pendingResourceProgress] for the two signals it combines);
          *  bytesSent counts each part's ciphertext once (first serve
@@ -654,7 +661,7 @@ class LinkSession internal constructor(
         requestId = null,
         isResponse = false,
         onProgress = onProgress,
-    ) { d -> withTimeoutOrNull(timeoutMs) { d.await() } }
+    ) { d -> awaitWithIdleWindow(d, idleTimeoutMs, { outboundActivity }) { false } }
 
     /**
      * Shared body of [sendResource] and the §11.1 Resource-form REQUEST.

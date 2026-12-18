@@ -28,6 +28,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -413,7 +414,7 @@ class LinkSessionTest {
         val (session, link, sentPackets) = newActiveLinkSession()
         val payload = ByteArray(2_000) { (it % 251).toByte() }
 
-        val send = async { session.sendResource(payload, timeoutMs = 5_000) }
+        val send = async { session.sendResource(payload, idleTimeoutMs = 5_000) }
         testScheduler.runCurrent()
 
         assertEquals(1, sentPackets.size,
@@ -429,6 +430,60 @@ class LinkSessionTest {
         assertEquals(false, send.await(), "no REQ + no PRF delivered → sendResource returns false")
     }
 
+    /** #71: a slow transfer that keeps asking for parts must not be
+     *  cancelled for its total duration. Each RESOURCE_REQ restarts the
+     *  idle window; only a whole window with no REQ ends the send. */
+    @Test fun `sendResource waits as long as the receiver keeps requesting parts`() = runTest {
+        val (session, link, sentPackets) = newActiveLinkSession()
+        val tokenCrypto = TokenCrypto(TestVectors.crypto)
+        val payload = ByteArray(3_000) { (it * 7).toByte() }
+
+        val send = async { session.sendResource(payload, idleTimeoutMs = 10_000) }
+        testScheduler.runCurrent()
+        val advParsed = parsePacket(sentPackets.first())!!
+        val adv = ResourceAdvertisement.parse(
+            tokenCrypto.decryptWithDerivedKey(advParsed.payload, link.derivedKey!!), link.linkId!!,
+        )
+        assertTrue(adv.hashmap.size >= 5, "test needs ≥5 parts; got ${adv.hashmap.size}")
+
+        suspend fun reqFor(slot: Int) {
+            val body = ByteArray(1 + 32 + 4).also {
+                it[0] = 0x00
+                adv.hash.copyInto(it, 1)
+                adv.hashmap[slot].copyInto(it, 33)
+            }
+            val pkt = buildPacket(
+                destType = DEST_LINK, packetType = PACKET_DATA, destHash = link.linkId!!,
+                context = CTX_RESOURCE_REQ,
+                payload = tokenCrypto.encryptWithDerivedKey(body, link.derivedKey!!),
+            )
+            session.handlePacket(parsePacket(pkt)!!)
+            testScheduler.runCurrent()
+        }
+
+        // One part every 8 s for 5 parts: 40 s in all, four times the
+        // idle window, but never 10 s without a request.
+        for (slot in 0 until 5) {
+            reqFor(slot)
+            testScheduler.advanceTimeBy(8_000)
+            testScheduler.runCurrent()
+            assertFalse(send.isCompleted, "cancelled at slot $slot while parts were still being requested")
+        }
+
+        // The receiver goes quiet: a whole idle window later the send ends.
+        testScheduler.advanceTimeBy(25_000)
+        testScheduler.runCurrent()
+        assertTrue(send.isCompleted, "a whole idle window with no request must end the send")
+        assertEquals(false, send.await())
+    }
+
+    @Test fun `sender idle timeout follows upstream's formula`() {
+        // rtt × 6 × 16 + 10 s grace + Σ(1..16) × 0.5 s = 68 s.
+        assertEquals(78_000L, Resource.senderIdleTimeoutMs(0.0))
+        // A #71-like link (RTT ~7.5 s): ~13 min of silence before giving up.
+        assertEquals(720_000L + 78_000L, Resource.senderIdleTimeoutMs(7.5))
+    }
+
     // ---------------------------------------------------------------------
     // §10.9 RESOURCE_ICL / RESOURCE_RCL — cancellation. Both directions:
     // inbound RCL fails our in-flight sendResource fast; our own timeout
@@ -442,7 +497,7 @@ class LinkSessionTest {
         val tokenCrypto = TokenCrypto(TestVectors.crypto)
         val payload = ByteArray(2_000) { (it % 251).toByte() }
 
-        val send = async { session.sendResource(payload, timeoutMs = 600_000) }
+        val send = async { session.sendResource(payload, idleTimeoutMs = 600_000) }
         testScheduler.runCurrent()
 
         val advParsed = parsePacket(sentPackets.first())!!
@@ -474,7 +529,7 @@ class LinkSessionTest {
         val tokenCrypto = TokenCrypto(TestVectors.crypto)
         val payload = ByteArray(2_000) { (it % 251).toByte() }
 
-        val send = async { session.sendResource(payload, timeoutMs = 5_000) }
+        val send = async { session.sendResource(payload, idleTimeoutMs = 5_000) }
         testScheduler.runCurrent()
         val advParsed = parsePacket(sentPackets.first())!!
         val advPlain = tokenCrypto.decryptWithDerivedKey(advParsed.payload, link.derivedKey!!)
@@ -574,7 +629,7 @@ class LinkSessionTest {
         val progressEvents = mutableListOf<Prog>()
 
         val send = async {
-            session.sendResource(payload, timeoutMs = 60_000, onProgress = { pct, bytes, total ->
+            session.sendResource(payload, idleTimeoutMs = 60_000, onProgress = { pct, bytes, total ->
                 progressEvents += Prog(pct, bytes, total)
             })
         }
@@ -673,7 +728,7 @@ class LinkSessionTest {
         val progressEvents = mutableListOf<Prog>()
 
         val send = async {
-            session.sendResource(payload, timeoutMs = 60_000, onProgress = { pct, bytes, _ ->
+            session.sendResource(payload, idleTimeoutMs = 60_000, onProgress = { pct, bytes, _ ->
                 progressEvents += Prog(pct, bytes)
             })
         }
@@ -723,7 +778,7 @@ class LinkSessionTest {
         // 2 KB payload → splits into multiple chunks at DEFAULT_SDU=464.
         val payload = ByteArray(2_000) { (it * 13).toByte() }
 
-        val send = async { session.sendResource(payload, timeoutMs = 30_000) }
+        val send = async { session.sendResource(payload, idleTimeoutMs = 30_000) }
         testScheduler.runCurrent()
 
         val advParsed = parsePacket(sentPackets.first())!!
@@ -823,7 +878,7 @@ class LinkSessionTest {
         val tokenCrypto = TokenCrypto(TestVectors.crypto)
         val payload = ByteArray(2_000) { (it * 17).toByte() }
 
-        val send = async { session.sendResource(payload, timeoutMs = 60_000) }
+        val send = async { session.sendResource(payload, idleTimeoutMs = 60_000) }
         testScheduler.runCurrent()
 
         val advParsed = parsePacket(sentPackets.first())!!
@@ -915,7 +970,7 @@ class LinkSessionTest {
         val tokenCrypto = TokenCrypto(TestVectors.crypto)
         val payload = ByteArray(2_000) { (it * 19).toByte() }
 
-        val send = async { session.sendResource(payload, timeoutMs = 60_000) }
+        val send = async { session.sendResource(payload, idleTimeoutMs = 60_000) }
         testScheduler.runCurrent()
 
         val advParsed = parsePacket(sentPackets.first())!!
@@ -970,7 +1025,7 @@ class LinkSessionTest {
         val payload = "an image-shaped payload that crosses chunk boundaries".encodeToByteArray() +
                        ByteArray(1500) { (it % 251).toByte() }
 
-        val send = async { session.sendResource(payload, timeoutMs = 30_000) }
+        val send = async { session.sendResource(payload, idleTimeoutMs = 30_000) }
         testScheduler.runCurrent()
 
         // Decrypt the emitted ADV to recover the integrity hash we need
@@ -1109,7 +1164,7 @@ class LinkSessionTest {
         val (session, link, sentPackets) = newActiveLinkSession()
         val payload = "short".encodeToByteArray()
 
-        val send = async { session.sendResource(payload, timeoutMs = 100) }
+        val send = async { session.sendResource(payload, idleTimeoutMs = 100) }
         testScheduler.runCurrent()
 
         // Deliver a PRF carrying a completely unrelated 32-byte hash —
@@ -1423,7 +1478,7 @@ class LinkSessionTest {
     @Test fun `PRF with the right hash but a wrong proof is ignored - section 10_8`() = runTest {
         val (session, link, sent) = newActiveLinkSession()
         val payload = ByteArray(1_500) { (it % 251).toByte() }
-        val send = async { session.sendResource(payload, timeoutMs = 30_000) }
+        val send = async { session.sendResource(payload, idleTimeoutMs = 30_000) }
         testScheduler.runCurrent()
         val h = decodeAdv(link, sent.first())["h"] as ByteArray
 
@@ -1440,7 +1495,7 @@ class LinkSessionTest {
     @Test fun `ADV is retransmitted MAX_ADV_RETRIES times then the resource is cancelled - section 10_4`() = runTest {
         val (session, link, sent) = newActiveLinkSession()
         link.rttSeconds = 0.5   // ADV timeout = 0.5·6 + 1 = 4 s
-        val send = async { session.sendResource(ByteArray(1_500), timeoutMs = 600_000) }
+        val send = async { session.sendResource(ByteArray(1_500), idleTimeoutMs = 600_000) }
         testScheduler.runCurrent()
         assertEquals(1, sent.size)
         testScheduler.advanceTimeBy(3_900); testScheduler.runCurrent()
@@ -1461,7 +1516,7 @@ class LinkSessionTest {
 
     @Test fun `a RESOURCE_REQ stops ADV retransmits`() = runTest {
         val (session, link, sent) = newActiveLinkSession()
-        val send = async { session.sendResource(ByteArray(1_500), timeoutMs = 600_000) }
+        val send = async { session.sendResource(ByteArray(1_500), idleTimeoutMs = 600_000) }
         testScheduler.runCurrent()
         val h = decodeAdv(link, sent.first())["h"] as ByteArray
         // Part-less REQ (flag 0x00, hash, no map hashes) still means "accepted".
@@ -1474,7 +1529,7 @@ class LinkSessionTest {
     @Test fun `HASHMAP_IS_EMPTY REQ is answered with HMU segment 0 - section 10_5`() = runTest {
         val (session, link, sent) = newActiveLinkSession()
         val payload = ByteArray(60_000) { (it % 251).toByte() }
-        val send = async { session.sendResource(payload, timeoutMs = 600_000) }
+        val send = async { session.sendResource(payload, idleTimeoutMs = 600_000) }
         testScheduler.runCurrent()
         val adv = decodeAdv(link, sent.first())
         val h = adv["h"] as ByteArray
@@ -1499,7 +1554,7 @@ class LinkSessionTest {
         val (session, link, sent) = newActiveLinkSession()
         link.mtu = 1064
         val payload = ByteArray(5_000) { (it % 251).toByte() }
-        val send = async { session.sendResource(payload, timeoutMs = 600_000) }
+        val send = async { session.sendResource(payload, idleTimeoutMs = 600_000) }
         testScheduler.runCurrent()
         val adv = decodeAdv(link, sent.first())
         val h = adv["h"] as ByteArray
