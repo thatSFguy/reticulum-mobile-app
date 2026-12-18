@@ -1,0 +1,1 @@
+• Images and files arriving over a slow link no longer stall when the screen is off: the app keeps the phone awake during a transfer so a lost part is asked for again.
