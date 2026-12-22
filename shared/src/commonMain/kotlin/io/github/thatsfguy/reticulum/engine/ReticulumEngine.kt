@@ -2165,22 +2165,44 @@ class ReticulumEngine(
     }
 
     /**
-     * One message in flight at a time across slow paths
-     * (`LXMRouter.slow_path_held`, round trip > 10 s). Fair, so held
-     * messages go out in submission order. Held messages spend no
-     * attempts.
+     * `LXMRouter.slow_path_held` (flows/lxmf-outbound-retry.md "Slow
+     * paths"), round trip > 10 s. Two rules, two locks:
+     *
+     * - [slowPathGate]: one message *in flight* at a time across all
+     *   slow destinations. Upstream counts a DIRECT message as in flight
+     *   only while SENDING over an established link, so the gate is held
+     *   around that transmission ([SlowPathTicket.inFlight]) and nowhere
+     *   else: not while a link to an unreachable peer fails to come up,
+     *   and not during the waits between attempts. Holding it for the
+     *   whole send let one unreachable contact stall every other
+     *   message for its entire retry schedule.
+     * - [slowDestGates]: an earlier unfinished message to the same
+     *   destination holds a later one, so a destination's messages keep
+     *   their order. Held for the whole send.
+     *
+     * Both are fair, so held messages go out in submission order. Held
+     * messages spend no attempts.
      */
     private val slowPathGate = Mutex()
+    private val slowDestGates = mutableMapOf<String, Mutex>()
+    private val slowDestGatesLock = Mutex()
 
-    /** A held slow-path slot. Released once: by [sendExistingMessage] when
-     *  the send concludes inline, or by the opportunistic retry loop it
-     *  was handed to. */
-    private inner class SlowPathTicket {
+    private suspend fun slowDestGate(destHashHex: String): Mutex =
+        slowDestGatesLock.withLock { slowDestGates.getOrPut(destHashHex) { Mutex() } }
+
+    /** A held per-destination slow-path slot. Released once: by
+     *  [sendExistingMessage] when the send concludes inline, or by the
+     *  opportunistic retry loop it was handed to. */
+    private inner class SlowPathTicket(private val destGate: Mutex) {
         var handedOff = false
         private var released = false
         fun release() {
-            if (!released) { released = true; slowPathGate.unlock() }
+            if (!released) { released = true; destGate.unlock() }
         }
+
+        /** Run [block] — a transmission on an established link — as the
+         *  one slow-path message in flight. */
+        suspend fun <T> inFlight(block: suspend () -> T): T = slowPathGate.withLock { block() }
     }
 
     /**
@@ -4253,25 +4275,26 @@ class ReticulumEngine(
         if (!LxmfRetrySchedule.isSlow(roundTrip)) {
             return sendExistingMessageNow(msgId, dest, content, title, id, ourDest, imageBytes, fileAttachment, audio, null)
         }
+        val destGate = slowDestGate(dest.hash)
         suspend fun gated(): Long {
-            val ticket = SlowPathTicket()
+            val ticket = SlowPathTicket(destGate)
             try {
                 return sendExistingMessageNow(msgId, dest, content, title, id, ourDest, imageBytes, fileAttachment, audio, ticket)
             } finally {
                 if (!ticket.handedOff) ticket.release()
             }
         }
-        if (slowPathGate.tryLock()) return gated()
-        // SPEC §7.1 / flows/lxmf-outbound-retry.md "Slow paths": another
-        // message is in flight on a slow path. Hold this one in the
-        // engine's scope (not the caller's, which may be a screen) and
-        // return; the row stays pending until its turn.
+        if (destGate.tryLock()) return gated()
+        // SPEC §7.1 / flows/lxmf-outbound-retry.md "Slow paths": an
+        // earlier message to this destination is unfinished. Hold this
+        // one in the engine's scope (not the caller's, which may be a
+        // screen) and return; the row stays pending until its turn.
         _events.tryEmit(EngineEvent.Log(
-            "msg #$msgId: held — one message at a time on slow paths (round trip ${roundTrip.toInt()} s)"
+            "msg #$msgId: held — an earlier message to this destination is still in progress (round trip ${roundTrip.toInt()} s)"
         ))
         sendStatus(msgId, "waiting for the previous message")
         scope.launch {
-            slowPathGate.lock()
+            destGate.lock()
             runCatching { gated() }.onFailure {
                 if (it is kotlinx.coroutines.CancellationException) throw it
                 _events.tryEmit(EngineEvent.Log("msg #$msgId: held send threw: ${it.message}"))
@@ -4418,6 +4441,7 @@ class ReticulumEngine(
             // with the image field inside tryDeliverOverLink's existing
             // fields-merge logic.
             tryDeliverOverLink(
+                slowPathTicket = slowPathTicket,
                 msgId = msgId,
                 dest = dest,
                 content = content,
@@ -4765,6 +4789,9 @@ class ReticulumEngine(
      * decrypt + parse + verify-sig correctly.
      */
     private suspend fun tryDeliverOverLink(
+        /** Held slow-path slot: the transmission runs inside its
+         *  [SlowPathTicket.inFlight]. Null on a fast path. */
+        slowPathTicket: SlowPathTicket? = null,
         msgId: Long,
         dest: io.github.thatsfguy.reticulum.store.StoredDestination,
         content: String,
@@ -5016,40 +5043,52 @@ class ReticulumEngine(
             // interval before this send has no recent evidence the peer
             // still holds it. If the proof then times out too, treat it
             // as dead rather than retrying on it (issue #69).
-            val sendStartedAt = nowMs()
-            session.lastReceipt = null
-            val quietBeforeSend = session.inboundIdleMs(sendStartedAt) > session.keepaliveIntervalMs()
-
-            val effectiveDataTimeout = run {
-                val rttMs = (session.link.rttSeconds * 1000).toLong()
-                if (rttMs > 0) (rttMs * 8 + 15_000L).coerceIn(30_000L, dataProofTimeout)
-                else dataProofTimeout
+            // The transmission is the slow-path "in flight" window
+            // (SENDING upstream): one message at a time across slow
+            // destinations, and only for as long as it is on the air.
+            var sendStartedAt = 0L
+            var quietBeforeSend = false
+            if (slowPathTicket != null && slowPathGate.isLocked) {
+                sendStatus(msgId, "waiting for another message to finish")
             }
+            suspend fun transmit(): Boolean {
+                sendStatus(msgId, "sending${trySuffix(attempt, maxAttempts)}")
+                sendStartedAt = nowMs()
+                session.lastReceipt = null
+                quietBeforeSend = session.inboundIdleMs(sendStartedAt) > session.keepaliveIntervalMs()
 
-            val delivered = runCatching {
-                if (asResource) {
-                    // Upstream's sender idle window (rtt × 6 × 16 + grace),
-                    // floored at the old per-hop patience for a link
-                    // whose RTT is still unmeasured.
-                    val resourceIdleTimeout = maxOf(
-                        dataProofTimeout * 8,
-                        io.github.thatsfguy.reticulum.resource.Resource.senderIdleTimeoutMs(session.link.rttSeconds),
-                    )
-                    session.sendResource(linkBody, resourceIdleTimeout) { percent, bytesSent, totalBytes ->
-                        // UX: surface chunk-by-chunk delivery progress.
-                        // ViewModel keys this by msgId and renders
-                        // `↑ 47% · 215 B/s` next to the bubble glyph so
-                        // a long LoRa send doesn't look hung — see
-                        // [LinkSession.sendResource] onProgress for the
-                        // percent/bytes semantics.
-                        _events.tryEmit(EngineEvent.ResourceProgress(msgId, percent, bytesSent, totalBytes))
-                    }
-                } else {
-                    session.sendDataAndAwaitProof(linkBody, effectiveDataTimeout)
+                val effectiveDataTimeout = run {
+                    val rttMs = (session.link.rttSeconds * 1000).toLong()
+                    if (rttMs > 0) (rttMs * 8 + 15_000L).coerceIn(30_000L, dataProofTimeout)
+                    else dataProofTimeout
                 }
-            }.onFailure {
-                _events.tryEmit(EngineEvent.Log("msg #$msgId: link $sendDesc send threw: ${it.message}"))
-            }.getOrDefault(false)
+
+                return runCatching {
+                    if (asResource) {
+                        // Upstream's sender idle window (rtt × 6 × 16 + grace),
+                        // floored at the old per-hop patience for a link
+                        // whose RTT is still unmeasured.
+                        val resourceIdleTimeout = maxOf(
+                            dataProofTimeout * 8,
+                            io.github.thatsfguy.reticulum.resource.Resource.senderIdleTimeoutMs(session.link.rttSeconds),
+                        )
+                        session.sendResource(linkBody, resourceIdleTimeout) { percent, bytesSent, totalBytes ->
+                            // UX: surface chunk-by-chunk delivery progress.
+                            // ViewModel keys this by msgId and renders
+                            // `↑ 47% · 215 B/s` next to the bubble glyph so
+                            // a long LoRa send doesn't look hung — see
+                            // [LinkSession.sendResource] onProgress for the
+                            // percent/bytes semantics.
+                            _events.tryEmit(EngineEvent.ResourceProgress(msgId, percent, bytesSent, totalBytes))
+                        }
+                    } else {
+                        session.sendDataAndAwaitProof(linkBody, effectiveDataTimeout)
+                    }
+                }.onFailure {
+                    _events.tryEmit(EngineEvent.Log("msg #$msgId: link $sendDesc send threw: ${it.message}"))
+                }.getOrDefault(false)
+            }
+            val delivered = slowPathTicket?.inFlight { transmit() } ?: transmit()
 
             if (delivered) {
                 session.lastReceipt?.let { messageRepo.setReceipt(msgId, it.hops, it.rssi, it.meshHops) }

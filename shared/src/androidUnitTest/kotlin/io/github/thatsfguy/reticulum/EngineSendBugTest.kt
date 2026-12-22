@@ -491,6 +491,96 @@ class EngineSendBugTest {
         drainTestScope(engine)
     }
 
+    /**
+     * Slow paths (flows/lxmf-outbound-retry.md "Slow paths"): one
+     * message in flight at a time, but a DIRECT message is only in
+     * flight while it is SENDING over an established link. A contact
+     * whose link never comes up must not hold every other message for
+     * its whole retry schedule — the field report: one unreachable
+     * endpoint over a low-bandwidth RNode, and messages to reachable
+     * ones sat waiting behind it.
+     */
+    @Test fun `an unreachable contact on a slow path does not hold messages to other contacts`() = runTest {
+        val (engine, repos) = newEngine()
+        val transport = FakeTransport()
+        // An RNode at the default SF10 / 250 kHz: round trip ~10.1 s, slow.
+        engine.attach(transport, ReticulumEngine.TransportKind.Ble)
+        // RF attach announces, and the first announce needs the one-time
+        // announce stamp (RNS 1.6), worked out on a real thread outside
+        // the virtual clock. Wait for it in real time before sending.
+        awaitFirstAnnounce(transport)
+        val unreachable = seedKnownDestination(repos)
+        val reachable = seedKnownDestination(repos)
+        engine.forTest_setDestAffinity(unreachable, ReticulumEngine.TransportKind.Ble)
+        engine.forTest_setDestAffinity(reachable, ReticulumEngine.TransportKind.Ble)
+        val logs = mutableListOf<String>()
+        val collector = launch {
+            engine.events.collect { if (it is ReticulumEngine.EngineEvent.Log) logs += "${testScheduler.currentTime / 1000}s ${it.line}" }
+        }
+        testScheduler.runCurrent()
+
+        fun linkRequestsTo(hex: String) = transport.sentPackets.count {
+            val p = parsePacket(it)
+            p != null && p.packetType == PACKET_LINKREQ && p.destHash.toHex() == hex
+        }
+
+        // The first send tries to open a link that never answers.
+        // It asks for a path first (~10 s on RF), then sends a link
+        // request whose proof never comes.
+        val first = async { engine.sendMessage(unreachable, "nobody home") }
+        testScheduler.advanceTimeBy(20_000); testScheduler.runCurrent()
+        assertTrue(linkRequestsTo(unreachable) >= 1, "the first send must have tried a link; logs:\n" + logs.joinToString("\n"))
+        assertTrue(!first.isCompleted, "still waiting on the unreachable link")
+
+        // A message to a different contact goes out straight away.
+        val second = async { engine.sendMessage(reachable, "are you there") }
+        testScheduler.advanceTimeBy(20_000); testScheduler.runCurrent()
+        assertTrue(!first.isCompleted, "the first is still retrying its unreachable contact")
+        assertTrue(
+            linkRequestsTo(reachable) >= 1,
+            "a message to a reachable contact must not wait behind an unreachable one; logs:\n" + logs.joinToString("\n"),
+        )
+
+        collector.cancel()
+        first.cancel(); second.cancel()
+        transport.disconnect()
+        drainTestScope(engine)
+    }
+
+    /** The other half of the slow-path rule: an earlier unfinished
+     *  message to the SAME destination still holds a later one, so a
+     *  contact's messages keep their order. */
+    @Test fun `on a slow path a second message to the same contact waits for the first`() = runTest {
+        val (engine, repos) = newEngine()
+        val transport = FakeTransport()
+        engine.attach(transport, ReticulumEngine.TransportKind.Ble)
+        // RF attach announces, and the first announce needs the one-time
+        // announce stamp (RNS 1.6), worked out on a real thread outside
+        // the virtual clock. Wait for it in real time before sending.
+        awaitFirstAnnounce(transport)
+        val bob = seedKnownDestination(repos)
+        engine.forTest_setDestAffinity(bob, ReticulumEngine.TransportKind.Ble)
+        val statuses = mutableListOf<ReticulumEngine.EngineEvent.SendStatus>()
+        val collector = launch {
+            engine.events.collect { if (it is ReticulumEngine.EngineEvent.SendStatus) statuses += it }
+        }
+        testScheduler.runCurrent()
+
+        val first = async { engine.sendMessage(bob, "one") }
+        testScheduler.advanceTimeBy(5_000); testScheduler.runCurrent()
+        val secondId = engine.sendMessage(bob, "two")
+        testScheduler.runCurrent()
+        val second = statuses.filter { it.messageId == secondId }.map { it.label }
+        assertEquals(listOf<String?>("waiting for the previous message"), second,
+            "the second message to the same contact is held, not sent alongside the first")
+
+        collector.cancel()
+
+        first.cancel()
+        transport.disconnect()
+        drainTestScope(engine)
+    }
+
     @Test fun `page fetch link request uses the route the path request just refreshed`() = runTest {
         assertLinkRequestUsesRefreshedRoute { engine, hash ->
             engine.fetchNomadPage(hash, proofTimeoutMs = 1_000L, responseTimeoutMs = 1_000L)
@@ -938,6 +1028,15 @@ class EngineSendBugTest {
      * suspensions that live inside the attach-jobs, while detach alone
      * misses the per-message retry-loop scope.launch from sendMessage.
      */
+    private fun TestScope.awaitFirstAnnounce(transport: FakeTransport) {
+        val deadline = System.currentTimeMillis() + 120_000
+        while (transport.sentPackets.none { parsePacket(it)?.packetType == PACKET_ANNOUNCE }) {
+            check(System.currentTimeMillis() < deadline) { "no announce after 120 s" }
+            Thread.sleep(20)
+            testScheduler.runCurrent()
+        }
+    }
+
     private fun TestScope.drainTestScope(engine: ReticulumEngine) {
         engine.detach()
         coroutineContext.cancelChildren()
