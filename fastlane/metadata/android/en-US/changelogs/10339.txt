@@ -1,0 +1,1 @@
+• Over a slow RNode link, a contact that can't be reached no longer holds up messages to everyone else: they go out while it keeps retrying. Messages to the same contact still go in order.
