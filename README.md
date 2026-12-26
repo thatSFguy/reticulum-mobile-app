@@ -67,4 +67,4 @@ You're welcome to use it, report bugs in existing features, report security issu
 
 ## License
 
-[AGPL-3.0-only](LICENSE).
+[AGPL-3.0-only](LICENSE.md).
