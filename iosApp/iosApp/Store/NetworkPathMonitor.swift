@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Reachability monitor backed by `NWPathMonitor`. Surfaces a single
 // @Published boolean — `isReachable` — that flips on the first

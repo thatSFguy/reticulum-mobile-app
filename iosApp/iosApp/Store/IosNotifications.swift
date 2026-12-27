@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Notification surface for incoming LXMF messages on iOS — the iOS
 // peer of Android's ReticulumService.showIncomingMessageNotification.

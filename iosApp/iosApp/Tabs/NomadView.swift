@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Nomad tab — list nomadnetwork.node destinations, fetch
 // /page/index.mu via the engine when a node is tapped, render the

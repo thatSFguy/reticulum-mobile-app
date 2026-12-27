@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // SwiftUI renderer for parsed v0.1.48 micron + v0.1.50 form fields.
 // Mirrors the Android `MicronView.kt` composable: heading levels,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Nodes tab — the raw mesh-discovery view: every observed destination,
 // filterable + searchable. After the UI redesign (docs/REDESIGN.md §6)

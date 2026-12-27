@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Keyboard-dismissal helpers. SwiftUI's TextField doesn't auto-dismiss
 // when the user taps outside of it — the system keyboard sits there

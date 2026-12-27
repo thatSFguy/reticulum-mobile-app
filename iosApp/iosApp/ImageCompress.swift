@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // JPEG compression ladders for outbound LXMF image attachments.
 // Mirrors Android `ImageCompress.kt` — the user picks an

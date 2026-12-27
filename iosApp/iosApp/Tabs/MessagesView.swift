@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Messages tab — one unified, Signal-style conversation list (the UI
 // redesign replaced the old Contacts/Inbox split — docs/REDESIGN.md

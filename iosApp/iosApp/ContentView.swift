@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Root tab-bar shell. Mirrors the Android NavigationBar after the UI
 // redesign (docs/REDESIGN.md §5): the default bar is Nodes · Messages ·

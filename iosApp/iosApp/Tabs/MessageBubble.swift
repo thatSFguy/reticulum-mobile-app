@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Single message bubble — outgoing (right-aligned, primary tint) vs
 // incoming (left-aligned, surface tint). RSSI / hop-count footer on

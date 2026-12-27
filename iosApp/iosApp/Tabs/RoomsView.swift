@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Rooms tab — the (experimental) Reticulum Relay Chat client. Mirrors
 // the Android `RoomsScreen.kt`: a three-level drill-down of

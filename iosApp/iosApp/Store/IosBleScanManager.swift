@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // CoreBluetooth scan manager — owns a CBCentralManager and emits
 // the running set of discovered NUS-advertising peripherals as a

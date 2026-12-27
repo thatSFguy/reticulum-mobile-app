@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Swift wrapper exposing CryptoKit's Curve25519 APIs as C-callable
 // functions, consumed via Kotlin/Native cinterop. CommonCrypto has

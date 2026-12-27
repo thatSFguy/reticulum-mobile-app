@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Force-directed visualization of every known destination, with the
 // local identity pinned at centre. IosTopology computation lives in

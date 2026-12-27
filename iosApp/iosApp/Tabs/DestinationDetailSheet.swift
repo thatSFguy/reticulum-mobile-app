@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // The shared "destination detail" bottom sheet — Phase 1 item 4 of the
 // UI redesign (docs/REDESIGN.md §6). One consistent surface, invoked

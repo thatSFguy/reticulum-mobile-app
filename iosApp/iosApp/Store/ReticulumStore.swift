@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // SwiftUI-side state holder for the iOS Reticulum app. Wraps the KMP
 // `ReticulumEngine` + `IosRepositories` + `IosCryptoProvider` triad

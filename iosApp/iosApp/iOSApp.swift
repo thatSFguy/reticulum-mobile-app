@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // iOS app entry point. Owns the lone `ReticulumStore` for the app's
 // lifetime and injects it into the SwiftUI environment so every tab

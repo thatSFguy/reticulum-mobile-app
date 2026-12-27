@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Single-conversation view — bubble timeline + compose row at the
 // bottom. Each ConversationView owns a small per-conversation

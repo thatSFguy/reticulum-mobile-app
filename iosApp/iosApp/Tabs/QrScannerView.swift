@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // AVFoundation-backed QR scanner for adding contacts. Recognises two
 // input shapes, matching the Android NodesScreen Add dialog:

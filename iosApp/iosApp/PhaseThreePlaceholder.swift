@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Common placeholder body each Phase 3 tab renders until its real
 // content is written. Three lines:

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Phase 3 — first real screen. Connect/disconnect a TCP transport
 // against an rnsd `TCPServerInterface` (e.g. `RNS.MichMesh.net:7822`)
