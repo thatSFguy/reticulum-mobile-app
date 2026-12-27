@@ -31,7 +31,7 @@ The protocol implementation has been verified end-to-end against live `tools/tes
 This is a **personal app, released in the open**. It does what I need an off-grid Reticulum client to do, it's complete for that scope, and it is deliberately **closed to new feature requests**. The goal is the opposite of feature growth: the smallest, most static attack surface I can keep secure and reason about. You are very welcome to:
 
 - **Use it** — install the signed APK, attach your own RNode (BLE / USB / Bluetooth Classic) or a TCP node, and message people. No account, no server, no telemetry.
-- **Fork it** — it's [AGPL-3.0](../LICENSE). Build your own version with whatever features you want; that's what the licence is for.
+- **Fork it** — it's [AGPL-3.0](../LICENSE.md). Build your own version with whatever features you want; that's what the licence is for.
 - **Report security issues** — see **[SECURITY.md](../SECURITY.md)**. Vulnerability reports are the one kind of report I actively want.
 - **Report bugs** in the *existing* feature set — a focused bug report is welcome.
 

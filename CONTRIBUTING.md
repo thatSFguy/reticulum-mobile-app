@@ -8,7 +8,7 @@ Code layout, building from source, and the security model are in **[docs/TECHNIC
 
 - **Security reports.** This is the one kind of contribution I actively want. Report privately — see **[SECURITY.md](SECURITY.md)**. Do not open a public issue or PR for a vulnerability.
 - **Bug reports for existing features.** If something that already ships is broken, a focused, reproducible bug report is welcome. Use the Bug report issue form.
-- **Forks.** The app is [AGPL-3.0](LICENSE). If you want it to do something it doesn't do, fork it and build that. That is the intended path for new functionality, and the licence exists precisely to let you.
+- **Forks.** The app is [AGPL-3.0](LICENSE.md). If you want it to do something it doesn't do, fork it and build that. That is the intended path for new functionality, and the licence exists precisely to let you.
 
 ## What's not accepted
 

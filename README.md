@@ -3,7 +3,7 @@
 *Off-grid encrypted messaging for Android & iOS, over LoRa radio or the open internet. No servers, no accounts, no app-store lock-in.*
 
 [![Latest release](https://img.shields.io/github/v/release/thatSFguy/reticulum-mobile-app?label=latest&sort=semver&color=blue)](https://github.com/thatSFguy/reticulum-mobile-app/releases/latest)
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE.md)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20iOS-informational.svg)](docs/TECHNICAL.md#platform-parity)
 
 ## Security
@@ -63,8 +63,8 @@ On a computer, the [web client](https://thatsfguy.github.io/reticulum-webclient/
 
 I built this for my own off-grid use and share it openly. It's complete for what I need and is closed to new features, because the goal is the smallest attack surface I can keep secure.
 
-You're welcome to use it, report bugs in existing features, report security issues, or fork it under the [AGPL-3.0](LICENSE). Feature requests and feature PRs will be closed. It's a security decision, not an unfriendly one. See [CONTRIBUTING.md](CONTRIBUTING.md).
+You're welcome to use it, report bugs in existing features, report security issues, or fork it under the [AGPL-3.0](LICENSE.md). Feature requests and feature PRs will be closed. It's a security decision, not an unfriendly one. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[AGPL-3.0-only](LICENSE).
+[AGPL-3.0-only](LICENSE.md).
