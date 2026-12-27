@@ -51,7 +51,7 @@
     { "@type": "Question", "name": "What is Reticulum?",
       "acceptedAnswer": { "@type": "Answer", "text": "Reticulum is a cryptography-based networking stack for building resilient networks over anything that moves bits — LoRa radio, packet radio, serial links, or TCP/IP. It needs no central infrastructure, no DNS, and no addressing authority. This app is a native mobile client for it." } },
     { "@type": "Question", "name": "Does it work without the internet or a cell signal?",
-      "acceptedAnswer": { "@type": "Answer", "text": "Yes. Attach an RNode LoRa radio over Bluetooth or USB and you can message other people entirely over radio — no cell service, no Wi-Fi, no infrastructure of any kind. When you do have a connection you can instead attach to a Reticulum transport node over TCP." } },
+      "acceptedAnswer": { "@type": "Answer", "text": "Yes. Attach an RNode LoRa radio over Bluetooth (or, on Android, USB) and you can message other people entirely over radio — no cell service, no Wi-Fi, no infrastructure of any kind. When you do have a connection you can instead attach to a Reticulum transport node over TCP." } },
     { "@type": "Question", "name": "Is the app free?",
       "acceptedAnswer": { "@type": "Answer", "text": "Yes — free and open source under the AGPL-3.0 licence. No ads, no subscriptions, no in-app purchases, no telemetry." } },
     { "@type": "Question", "name": "Do I need an account or a phone number?",
@@ -63,7 +63,7 @@
     { "@type": "Question", "name": "Are my messages encrypted?",
       "acceptedAnswer": { "@type": "Answer", "text": "Yes. Message bodies are end-to-end encrypted with X25519 key exchange, AES-256, and HMAC authentication. Transport-node operators and anyone listening on the radio see only ciphertext, never message content. Some metadata is visible because of how Reticulum works, not because of this app: anyone running a node you connect to, or within radio range, can see your destination hash, your announces, and when you are online." } },
     { "@type": "Question", "name": "Can it browse pages, not just send messages?",
-      "acceptedAnswer": { "@type": "Answer", "text": "Yes. The Nomad tab is a full NomadNet page browser — it renders mesh-hosted pages with formatting, tables, forms, and links you can follow across the network. You can also search NomadNet pages straight from the Nomad tab." } }
+      "acceptedAnswer": { "@type": "Answer", "text": "Yes. Turn on the NomadNet browser in Settings → Features and the Nomad tab is a full page browser — it renders mesh-hosted pages with formatting, tables, forms, and links you can follow across the network. You can also search NomadNet pages straight from the Nomad tab." } }
   ]
 }
 </script>
@@ -265,7 +265,7 @@
       </div>
       <div class="card">
         <h3>Works fully off-grid</h3>
-        <p>Attach an RNode LoRa radio over Bluetooth or USB and message peers with no cell
+        <p>Attach an RNode LoRa radio over Bluetooth (or, on Android, USB) and message peers with no cell
           signal, no Wi-Fi, and no infrastructure at all. Or attach over TCP to a Reticulum
           transport node when you have a connection — or run several transports at once.</p>
       </div>
@@ -283,8 +283,8 @@
       </div>
       <div class="card">
         <h3>Persistent background listening</h3>
-        <p>A foreground service keeps the radio link alive and raises a notification the moment
-          a message arrives — even with the app closed and the screen off.</p>
+        <p>On Android, a foreground service keeps the radio link alive and raises a notification
+          the moment a message arrives — even with the app closed and the screen off.</p>
       </div>
       <div class="card">
         <h3>You own your identity</h3>
@@ -299,7 +299,7 @@
       <div class="card">
         <h3>Open &amp; auditable</h3>
         <p>AGPL-3.0 licensed. Android builds are reproducible — two builds of the same release
-          are byte-identical — and the security audit is public in the repository.</p>
+          are byte-identical — and a summary of the security audits is public in the repository.</p>
       </div>
     </div>
   </div>
@@ -355,7 +355,7 @@
       </div>
       <div class="card">
         <h3>iOS</h3>
-        <p>An unsigned <code>.ipa</code> ships on every release. Re-sign it locally with a free
+        <p>An unsigned <code>.ipa</code> ships with every iOS release (listed as a pre-release on the releases page). Re-sign it locally with a free
           Apple ID using <a href="https://altstore.io/">AltStore</a> or SideStore — no paid
           Apple Developer Program required.</p>
         <p style="margin-top:14px">In AltStore or SideStore, add this <strong>source URL</strong>
@@ -382,7 +382,7 @@
     </details>
     <details>
       <summary>Does it work without the internet or a cell signal?</summary>
-      <p>Yes. Attach an RNode LoRa radio over Bluetooth or USB and you can message other people
+      <p>Yes. Attach an RNode LoRa radio over Bluetooth (or, on Android, USB) and you can message other people
         entirely over radio — no cell service, no Wi-Fi, no infrastructure of any kind. When you
         do have a connection you can instead attach to a Reticulum transport node over TCP.</p>
     </details>
@@ -418,7 +418,7 @@
     </details>
     <details>
       <summary>Can it browse pages, not just send messages?</summary>
-      <p>Yes. The Nomad tab is a full NomadNet page browser — it renders mesh-hosted pages with
+      <p>Yes. Turn on the NomadNet browser in Settings → Features and the Nomad tab is a full page browser — it renders mesh-hosted pages with
         formatting, tables, forms, and links you can follow across the network. You can also
         search NomadNet pages straight from the Nomad tab.</p>
     </details>

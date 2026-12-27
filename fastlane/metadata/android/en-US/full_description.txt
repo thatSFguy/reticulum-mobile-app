@@ -17,8 +17,7 @@ WHAT YOU GET
   retry and delivery proofs.
 • NomadNet browser — view text pages and submit forms on Reticulum-hosted
   Nomad nodes, plus /file/ attachment downloads.
-• Nodes view with OpenStreetMap (for destinations that broadcast lat/lon)
-  and a force-directed Graph view showing relay topology.
+• Nodes view with a force-directed Graph view showing relay topology.
 • Foreground service keeps the BLE link to your RNode alive so messages
   arrive (and notify) while the app is backgrounded.
 • LXMF propagation node sync — fetch messages queued for you while offline.
@@ -39,19 +38,25 @@ PRIVACY
 
 • No analytics, no tracking, no telemetry.
 • No third-party advertising or analytics SDKs.
-• The only outbound network traffic is whatever transport you configure
-  (the rnsd host you type in, the RNode you pair to) plus OpenStreetMap
-  tile fetches when you open the Nodes map.
+• The only outbound network traffic is the transport you connect: the
+  RNode you pair to, or the rnsd host you choose. The app makes no web
+  requests of its own and has no map.
 • Crash data is not collected.
 
 PERMISSIONS
 
 • Bluetooth (scan + connect): pair with and talk to your RNode radio.
   BLUETOOTH_SCAN is declared with usesPermissionFlags="neverForLocation".
-• Foreground service (connected device): maintain the persistent BLE
-  link to your radio while backgrounded, so incoming messages can fire
-  notifications. Same use case as Meshtastic's foreground service.
+• Foreground service (connected device, data sync): keep the link to
+  your radio or your rnsd host up while backgrounded, so incoming
+  messages can fire notifications. Same use case as Meshtastic's
+  foreground service.
 • Notifications: alert you to incoming LXMF messages.
+• Internet: only for the TCP connection to an rnsd host you connect.
+• Camera: scan QR codes and take a photo to attach. Asked on first use.
+• Microphone: record voice clips. Asked on first use.
+• Wake lock and battery-optimisation exemption: keep the connection and
+  a running file transfer alive while the screen is off.
 
 OPEN SOURCE
 

@@ -114,7 +114,7 @@ android {
     // build server, so two byte-different APKs result from
     // identical source. Turning it off means the APK doesn't
     // carry that metadata; users can still derive the same info
-    // from the lockfile / build.gradle.kts checked into the
+    // from build.gradle.kts / verification-metadata.xml in the
     // repo. Audit reference: 2026-05-13 F-Droid prep.
     dependenciesInfo {
         includeInApk = false

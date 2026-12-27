@@ -14,14 +14,14 @@ The text below is what to paste into that field for the **first** submission. Fo
 >
 > The app's primary function — LoRa mesh messaging — requires an external Bluetooth LE accessory called an "RNode" (an open-source LoRa modem). RNodes are not available through Apple's MFi program, but they enumerate as a standard Bluetooth Low Energy peripheral exposing the Nordic UART Service (NUS) and connect via the standard `CoreBluetooth` API. A reviewer testing the app will not have an RNode and will not see live mesh traffic.
 >
-> **To test the app end-to-end without an RNode**, use the *Connect over Internet* option in Settings → Transports. The app ships with a default suggestion of `RNS.MichMesh.net:7822`, a public Reticulum transport node. Once connected:
+> **To test the app end-to-end without an RNode**, use Settings → Connection → *TCP transport node* and tap *Connect TCP*. The host field is pre-filled with a public Reticulum transport node picked at random from a built-in list. Once connected:
 > - Wait 30-60 seconds for the announce flood to populate the Nodes tab. You'll see multiple destinations appear.
-> - Tap any destination in the Nodes tab to navigate to a conversation.
+> - Tap any destination in the Nodes tab to open its detail sheet, then tap Message to open a conversation.
 > - Send a "test from App Review" message; if the destination is online, you'll see a delivery proof come back within ~10 seconds.
 >
 > ## "Unrestricted web access" classification
 >
-> The Nomad tab (third bottom-nav tab) is a custom renderer for the NomadNet `.mu` (micron) page format, operating exclusively over the Reticulum mesh protocol. It is **not** a web browser:
+> The Nomad tab (off by default — turn it on in Settings → Features) is a custom renderer for the NomadNet `.mu` (micron) page format, operating exclusively over the Reticulum mesh protocol. It is **not** a web browser:
 > - No URL bar, no URL-parsing code path.
 > - No `WKWebView`, `UIWebView`, or `SFSafariViewController` is instantiated anywhere in the binary. (Confirmable from `otool -L` on the shipped IPA — no WebKit framework is linked.)
 > - "Links" resolve to other Reticulum destination hashes (16-byte identifiers), not URLs.
@@ -47,7 +47,7 @@ The text below is what to paste into that field for the **first** submission. Fo
 >
 > Outbound network traffic is limited to:
 > - User-initiated Reticulum mesh traffic (encrypted, point-to-point) over the user's chosen transport.
-> - OpenStreetMap tile fetches when the Nodes/Map view is opened and at least one observed destination advertises GPS coordinates. (Optional, never auto-triggered.)
+> - Apple MapKit map data when the Map pane of the Nodes tab is opened. (Optional, never auto-triggered.)
 >
 > ## Moderation
 >
@@ -55,7 +55,7 @@ The text below is what to paste into that field for the **first** submission. Fo
 >
 > ## Open source
 >
-> Full source is at <https://github.com/thatSFguy/reticulum-mobile-app> (MIT license). The binary in this submission is built from a public tag on that repository.
+> Full source is at <https://github.com/thatSFguy/reticulum-mobile-app> (AGPL-3.0 license). The binary in this submission is built from a public tag on that repository.
 >
 > ## Demo account
 >

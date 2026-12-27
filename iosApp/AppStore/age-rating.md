@@ -25,7 +25,7 @@ The questionnaire walks through about 20 categories. Most are trivially "None" f
 | Gambling and contests | No | App has no gambling or contests. |
 | Gambling — simulated | No | App has no simulated gambling. |
 | Contests | No | App has no contests. |
-| Unrestricted web access | **No** | App does NOT contain an open web browser. The Nomad browser only renders NomadNet pages from the mesh, which is a closed, opt-in network — not the public Internet. Map view fetches OpenStreetMap tiles but does not render arbitrary user-navigable web URLs. |
+| Unrestricted web access | **No** | App does NOT contain an open web browser. The Nomad browser only renders NomadNet pages from the mesh, which is a closed, opt-in network — not the public Internet. Map view uses Apple MapKit but does not render arbitrary user-navigable web URLs. |
 | User-generated content | **Yes — moderated** | The app delivers user-to-user messages. Apple's "User-generated content" question covers this. Answer: **Yes**, then for the follow-up "does this content reach a public audience" answer **No** — messages are point-to-point or small-group within a mesh the user explicitly attaches to; there is no public feed, no discoverability surface, no broadcast-to-strangers function. |
 | Moderation in place | **Yes, blocking + reporting** | The app supports per-contact block (achievable via the "Delete destination" action which removes the contact and stops further delivery). Reporting is local-only (no central reporting endpoint exists for a decentralized mesh); document this in the App Review Notes (see [review-notes.md](review-notes.md)) so the reviewer doesn't reject for missing moderation. |
 | In-app purchases | No | App has no IAPs and no subscription. |

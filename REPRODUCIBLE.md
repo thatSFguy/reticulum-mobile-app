@@ -10,7 +10,7 @@ cd reticulum-mobile-app
 git checkout android-vX.Y.Z
 
 # Pin the toolchain via the values in build.gradle.kts (below).
-# JDK 17 is required; OpenJDK 17.0.x works.
+# Release CI builds with JDK 17 (Temurin); use 17 to match.
 
 ./gradlew :androidApp:assembleRelease \
     -PversionName=X.Y.Z \
@@ -19,7 +19,7 @@ git checkout android-vX.Y.Z
 sha256sum androidApp/build/outputs/apk/release/androidApp-release-unsigned.apk
 ```
 
-Compare the hash to the one in the release-page checksum file (e.g. `Reticulum-Android-X.Y.Z-release.apk.sha256` attached to the GitHub release). If they match (after the APK signing block is stripped — `apksigner verify --print-certs` lets you separate signature from contents), the build is reproducible.
+The released APK is signed, so its hash will not equal the hash of your unsigned build, and no checksum file is published with the release. Compare the two with a tool that sets the signature aside, as described under [Signing](#signing). If the contents match, the build is reproducible.
 
 ## Pinned toolchain
 
@@ -27,17 +27,17 @@ The versions below are the ones every released APK is built against. They live i
 
 | Tool | Version | Source of truth |
 |---|---|---|
-| JDK | 17 (via `kotlin { jvmToolchain(17) }`) | `androidApp/build.gradle.kts:10`, `shared/build.gradle.kts` |
+| JDK | 17 in release CI; bytecode target pinned to 17 (no `jvmToolchain`, so a newer JDK also builds) | `.github/workflows/android-release.yml`, `androidApp/build.gradle.kts`, `shared/build.gradle.kts` |
 | Gradle | 8.7 | `gradle/wrapper/gradle-wrapper.properties` (`distributionUrl`) |
 | Android Gradle Plugin | 8.2.2 | `build.gradle.kts:4-5` |
 | Kotlin | 2.0.21 | `build.gradle.kts:6-7,9` |
 | Compose Gradle Plugin | 1.7.3 | `build.gradle.kts:8` |
 | KSP | 2.0.21-1.0.25 | `build.gradle.kts:10` |
-| Android compileSdk / targetSdk | 34 | `androidApp/build.gradle.kts:15,20` |
-| Android minSdk | 26 | `androidApp/build.gradle.kts:19` |
+| Android compileSdk / targetSdk | 34 | `androidApp/build.gradle.kts` |
+| Android minSdk | 26 | `androidApp/build.gradle.kts` |
 | SQLDelight | 2.0.2 | `build.gradle.kts:14` |
 
-App dependencies (Compose 1.7.6, Material3 1.3.1, Room 2.6.1, ZXing 4.3.0 / 3.5.3, Bouncy Castle 1.78.1, kotlinx-coroutines 1.8.1, kotlinx-datetime 0.6.1, Apache Commons Compress 1.27.1) are pinned exactly in `androidApp/build.gradle.kts` and `shared/build.gradle.kts` — no dynamic ranges.
+App dependencies (Compose 1.7.6, Material3 1.3.1, Room 2.6.1, ZXing 4.3.0 / 3.5.3, Bouncy Castle 1.85.2, kotlinx-coroutines 1.8.1, kotlinx-datetime 0.6.1, Apache Commons Compress 1.28.0) are pinned exactly in `androidApp/build.gradle.kts` and `shared/build.gradle.kts` — no dynamic ranges.
 
 ## What was done to make this reproducible
 
@@ -65,22 +65,23 @@ Two settings turn off the non-deterministic bits AGP / Gradle would otherwise st
    }
    ```
 
-The information `dependenciesInfo` would have included is recoverable from the lockfile / `build.gradle.kts` checked into the repo, so this isn't a loss of audit data.
+The information `dependenciesInfo` would have included is recoverable from `build.gradle.kts` and `gradle/verification-metadata.xml` checked into the repo, so this isn't a loss of audit data.
 
 ## Signing
 
-Releases on GitHub are signed with a keystore held in GitHub Actions secrets (`RELEASE_KEYSTORE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`). The signing certificate fingerprint (SHA-256) is:
+Releases on GitHub are signed with a keystore held in GitHub Actions secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`). The signing certificate fingerprint (SHA-256) is:
 
 ```
-TODO: capture from the signed v1.1.28 release APK with:
-  apksigner verify --print-certs Reticulum-Android-1.1.28-release.apk | grep "SHA-256 digest"
+4e0c8b7ac92534c5001f81d56498ce92073320876dac5447e35d6e393cd892d3
 ```
+
+(Certificate `CN=Reticulum Mobile, O=thatSFguy, C=US`, read from the 1.2.139 release APK. Check it yourself with `apksigner verify --print-certs Reticulum-Android-X.Y.Z-release.apk`.)
 
 Anyone verifying a build should:
 
 1. Build the unsigned APK locally (steps above).
 2. Pull the signed APK from the GitHub release.
-3. Strip the APK signing block from the signed APK using `apksigner` and compare the resulting v2-signing-stripped content against the local unsigned APK. They should match byte-for-byte.
+3. Compare the two with [apksigcopier](https://github.com/obfusk/apksigcopier), which copies the release signature onto the local build and checks that the result verifies: `apksigcopier compare Reticulum-Android-X.Y.Z-release.apk --unsigned androidApp-release-unsigned.apk`. `apksigner` cannot strip a signature by itself.
 
 ## What can still break reproducibility
 

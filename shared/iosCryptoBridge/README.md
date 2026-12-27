@@ -2,7 +2,7 @@
 
 Swift wrapper exposing CryptoKit's Curve25519 APIs as C-callable functions for Kotlin/Native cinterop. Used by `IosCryptoProvider` (iOS Phase 2B) to fulfill the 7 Ed25519 / X25519 methods on the `CryptoProvider` interface — CommonCrypto has no Curve25519 surface, so we route those operations through CryptoKit.
 
-The other 7 `CryptoProvider` methods (SHA-256, HMAC, AES-CBC, HKDF, randomBytes) are pure CommonCrypto and don't need this bridge — they ship in `IosCryptoProvider.kt` directly.
+The other 7 `CryptoProvider` methods (SHA-256, HMAC, AES-CBC, HKDF, randomBytes) don't need this bridge: they use CommonCrypto, Security.framework's `SecRandomCopyBytes`, and a Kotlin HKDF over HMAC — they ship in `IosCryptoProvider.kt` directly.
 
 ## Build
 

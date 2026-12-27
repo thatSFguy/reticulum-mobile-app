@@ -50,9 +50,8 @@ A useful report has:
 
 ## What I'll do
 
-- Acknowledge receipt within **3 business days**. If you don't hear
-  back, the email may have been filtered — please escalate via a
-  different channel.
+- Acknowledge receipt within **3 business days**, in the advisory
+  thread.
 - Triage to a severity level within **7 days**.
 - Targeted fix release timeline depending on severity:
   - **Critical** — patch and release within 7 days, immediately

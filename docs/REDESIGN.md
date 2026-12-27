@@ -1,6 +1,6 @@
 # UI redesign proposal
 
-**Status:** proposal — for review, no code yet. Captures the
+**Status:** shipped on both platforms (see §10); kept as the design record. Captures the
 "the UI is clunky" feedback (received 2026-05-18) and a direction to
 fix it. Reviewed/refined with the maintainer before writing.
 

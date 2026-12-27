@@ -52,7 +52,7 @@ KEY CAPABILITIES
 
 • Identity portability — export your identity to a passphrase-encrypted .rmid archive and re-import on another device. The archive format is wire-compatible with the Android version of this app.
 
-• Image attachments — send a compressed JPEG (up to 20 KB after the auto-compression ladder) alongside any message. Wire-compatible with Sideband and Columba.
+• Image attachments — send a JPEG alongside any message, at a size you pick from 5 KB up to 4 MB. Wire-compatible with Sideband and Columba.
 
 • Foreground listening — the app posts a system notification when a new message arrives while it's backgrounded. Tap the notification to jump into the conversation.
 
@@ -62,11 +62,11 @@ This app is built for people who already understand what Reticulum is. It assume
 
 PRIVACY
 
-This app does not collect, log, transmit, or sell any personal data. No analytics SDKs. No advertising SDKs. No third-party services. No login. No cloud sync. The only outbound traffic is whatever transport you explicitly attach (LoRa via your RNode, or TCP to a transport node you select). The map view fetches OpenStreetMap tiles when you observe a destination that advertises GPS coordinates — those tile fetches are the single HTTP-style call the app makes.
+This app does not collect, log, transmit, or sell any personal data. No analytics SDKs. No advertising SDKs. No third-party services. No login. No cloud sync. The only outbound traffic is whatever transport you explicitly attach (LoRa via your RNode, or TCP to a transport node you select). The optional Map pane uses Apple MapKit, which loads Apple map data when you open it — that is the only network traffic the app makes outside the transport you attach.
 
 OPEN SOURCE
 
-The full source code is available at https://github.com/thatSFguy/reticulum-mobile-app under the MIT license. Builds are reproducible from the public repository.
+The full source code is available at https://github.com/thatSFguy/reticulum-mobile-app under the AGPL-3.0 license. The app is built from a public tag on that repository.
 ```
 
 ## Promotional text (170 char max)

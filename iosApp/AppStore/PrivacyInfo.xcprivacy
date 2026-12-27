@@ -31,7 +31,7 @@
     <!-- Types of data collected and sent off-device. Empty because we
          don't collect anything (the only off-device data flows are
          (a) Reticulum mesh traffic the user explicitly sends, and
-         (b) OpenStreetMap tile fetches; neither is "data collected"
+         (b) Apple MapKit map data; neither is "data collected"
          in Apple's sense, which means data the app sends to a server
          operated by the developer or a third party for the developer's
          use). -->

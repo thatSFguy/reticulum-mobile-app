@@ -18,7 +18,7 @@ Specifically:
 
 - The app's primary function is **messaging over a radio mesh**, not cryptography. Encryption is a means to deliver the messaging functionality, not the marketed feature.
 
-- The app is **mass-market, royalty-free, and distributed without restriction** (this App Store submission, plus the public GitHub repository under MIT license).
+- The app is **mass-market, royalty-free, and distributed without restriction** (this App Store submission, plus the public GitHub repository under the AGPL-3.0 license).
 
 Q: **Does your app implement any encryption algorithms that are proprietary or not accepted as standard by international standard bodies (IEEE, IETF, ITU, etc.)?**
 A: **No.**

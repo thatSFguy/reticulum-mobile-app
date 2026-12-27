@@ -35,13 +35,13 @@ iOS' standard system-level backup (iCloud Backup, if you have it enabled) may co
 ## What leaves your device
 
 - **Whatever you send over Reticulum** — the entire purpose of the app. Outbound mesh traffic is routed via the transport (LoRa via an attached RNode, or TCP to a transport node you selected). End-to-end encrypted to the recipient using Curve25519 + AES-256 + HMAC-SHA256.
-- **OpenStreetMap tile requests** — *only* when you open the Nodes / Map view and have at least one destination in your contact list that advertises GPS coordinates. The tile server (`tile.openstreetmap.org` by default) sees your IP address and which map regions you panned to. No other data is included. You can avoid these requests entirely by not opening the Map view.
+- **Apple Maps data** — *only* when you open the Map pane of the Nodes tab. The map is Apple MapKit, so Apple's map servers see your IP address and which map regions you viewed, under Apple's own privacy policy. No other data is included. You can avoid these requests entirely by not opening the Map pane.
 
 That's the complete list. There are no other network connections initiated by the app.
 
 ## Open source
 
-The full source code is available at <https://github.com/thatSFguy/reticulum-mobile-app> under the MIT license. You can verify everything claimed here by inspecting the code — there is no proprietary or obfuscated component that hides additional data flows.
+The full source code is available at <https://github.com/thatSFguy/reticulum-mobile-app> under the AGPL-3.0 license. You can verify everything claimed here by inspecting the code — there is no proprietary or obfuscated component that hides additional data flows.
 
 ## Contact
 
