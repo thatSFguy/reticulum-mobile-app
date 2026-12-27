@@ -1,0 +1,2 @@
+• When the Bluetooth connection to a node drops, the log now says why (out of range or power lost, the node hung up, the phone hung up) and how long the connection lasted.
+• Corrected help text that no longer matched what the app does: how often announces go out (every 60 minutes over an internet hub, every 10 minutes over a radio), Relay Chat name changes, the Transports switches, propagation node choice and stamp costs.
