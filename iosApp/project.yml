@@ -70,8 +70,8 @@ targets:
           as a contact without typing a 32-character hex string.
         NSMicrophoneUsageDescription: >-
           Reticulum uses the microphone to record voice-message clips you
-          choose to send over the LoRa mesh. Audio is recorded only while
-          you hold or tap the record button.
+          choose to send. Recording starts when you tap the microphone
+          and stops when you tap it again.
     sources:
       - path: iosApp
     settings:

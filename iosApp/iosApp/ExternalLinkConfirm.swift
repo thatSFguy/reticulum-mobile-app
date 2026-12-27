@@ -156,13 +156,21 @@ extension View {
 /// which is what separates this from opening a page: accepting does not
 /// connect once, it makes the app come back to this hub at every launch.
 private func roomLinkWarning(_ link: ReticulumStore.PendingRoomLink) -> String {
-    let lead = link.room.isEmpty
-        ? "This link connects you to a Relay Chat hub you have never connected to:"
-        : "This link joins \"\(boundLinkText(link.room))\" on a Relay Chat hub you have never connected to:"
-    return lead + "\n\n\(link.hubHash)\n\n"
+    // A link with no room only saves the hub: nothing connects until
+    // the user taps Connect there. A room link connects at once.
+    if link.room.isEmpty {
+        return "This link adds a Relay Chat hub you have never connected to:"
+            + "\n\n\(link.hubHash)\n\n"
+            + "The hub was chosen by whoever sent the link, not you. Nothing connects "
+            + "until you tap Connect on it. Once you do, its operator will see your device "
+            + "connect, and your app will reconnect to it every time it starts, until you "
+            + "disconnect from it or remove it on the Rooms tab."
+    }
+    return "This link joins \"\(boundLinkText(link.room))\" on a Relay Chat hub you have never connected to:"
+        + "\n\n\(link.hubHash)\n\n"
         + "The hub operator — chosen by whoever sent the link, not you — will see your "
         + "device connect. Your app will also reconnect to this hub every time it starts, "
-        + "until you remove it on the Rooms tab."
+        + "until you disconnect from it or remove it on the Rooms tab."
 }
 
 /// Bound a room name for display. It comes off an attacker-authored

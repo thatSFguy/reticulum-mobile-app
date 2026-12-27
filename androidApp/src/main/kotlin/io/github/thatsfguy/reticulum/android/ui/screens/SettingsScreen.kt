@@ -768,9 +768,9 @@ fun SettingsScreen(
         if (route == SettingsRoute.Connection) Section("Transports") {
             Text(
                 "Turn off any transport you don't use. A disabled transport is "
-                    + "never started — it won't scan, connect, or parse incoming "
-                    + "bytes — so this install only exposes the paths you actually "
-                    + "rely on.",
+                    + "never connected, so this install only exposes the paths you "
+                    + "actually rely on. Turning one off does not drop a connection "
+                    + "that is already up: disconnect it first.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -967,7 +967,7 @@ fun SettingsScreen(
             val scopeUi = androidx.compose.runtime.rememberCoroutineScope()
 
             Text(
-                "Applied automatically when BLE connects to an RNode. Match these to the " +
+                "Applied automatically when an RNode connects. Match these to the " +
                     "rest of your mesh (your RatDeck / Sideband / NomadNet peers) — wrong " +
                     "freq/BW/SF means no one hears you.",
                 style = MaterialTheme.typography.bodySmall,
@@ -1306,9 +1306,9 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.bodyMedium,
             )
             Text(
-                "Advertises a stamp cost in your announce. Senders must burn that much "
-                    + "CPU per message before you'll accept it — the anti-spam mechanism "
-                    + "built into LXMF. Rough sender cost on a phone: Light ≈ 0.03 s, "
+                "Advertises a stamp cost in your announce. It asks senders to burn that "
+                    + "much CPU per message — the anti-spam mechanism built into LXMF. "
+                    + "Messages without a stamp are dropped only if you turn on the switch below. Rough sender cost on a phone: Light ≈ 0.03 s, "
                     + "Medium ≈ 0.4 s, Heavy ≈ 7 s. Senders that don't implement stamps "
                     + "(and older clients) can't satisfy any cost at all.",
                 style = MaterialTheme.typography.bodySmall,
@@ -1873,7 +1873,7 @@ private fun PropagationPickerDialog(
                         if (query.isBlank()) item(key = "_auto") {
                             PropagationPickerRow(
                                 title = "Automatic",
-                                subtitle = "Closest by hops, with up to 5 fallbacks",
+                                subtitle = "Closest by hops, tries up to 5 nodes",
                                 selected = selectedHash.isEmpty(),
                                 onClick = { onPick("") },
                             )

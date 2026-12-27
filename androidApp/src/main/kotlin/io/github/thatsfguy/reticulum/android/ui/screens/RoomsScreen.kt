@@ -671,8 +671,8 @@ private fun EditNickDialog(
                 )
                 Text(
                     "The name shown next to your messages. Leave empty to " +
-                        "send unnamed. A change takes effect the next time " +
-                        "you connect to this hub.",
+                        "send unnamed. A change takes effect at once, also " +
+                        "while you are connected.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

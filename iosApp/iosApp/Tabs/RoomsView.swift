@@ -338,7 +338,7 @@ struct RrcHubDetailView: View {
             }
             Button("Cancel", role: .cancel) { }
         } message: {
-            Text("The name shown next to your messages. Leave empty to send unnamed. Takes effect the next time you connect.")
+            Text("The name shown next to your messages. Leave empty to send unnamed. A change takes effect at once, also while you are connected.")
         }
         .alert(
             "Remove this room?",

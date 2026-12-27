@@ -118,7 +118,7 @@ internal fun RoomLinkConfirmDialog(viewModel: ReticulumViewModel) {
                         "have never connected to:\n\n${link.hubHash}\n\n" +
                         "The hub operator — chosen by whoever sent the link, not you — will " +
                         "see your device connect. Your app will also reconnect to this hub " +
-                        "every time it starts, until you remove it from the Rooms tab.",
+                        "every time it starts, until you disconnect from it or remove it on the Rooms tab.",
                 )
             },
             confirmButton = {

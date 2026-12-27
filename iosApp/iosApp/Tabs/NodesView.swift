@@ -535,7 +535,7 @@ private struct NodeMapView: View {
             ContentUnavailableView(
                 "No mapped nodes",
                 systemImage: "map",
-                description: Text("Destinations appear here once they announce a location — e.g. an RLR telemetry beacon or a Sideband location share.")
+                description: Text("Destinations appear here once they announce a location — e.g. an RLR telemetry beacon.")
             )
         } else {
             Map(initialPosition: .automatic, selection: $selectedHash) {

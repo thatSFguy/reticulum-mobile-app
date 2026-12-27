@@ -94,7 +94,7 @@ object SendTimeEstimate {
     /** The image-tier chooser's explanation line. */
     fun chooserMessage(pipe: SendPipe?): String =
         if (pipe == null) "Larger sizes look better but take longer to send."
-        else "Over LoRa, ${hopsLabel(pipe.hops)}: sizes that would take more than a minute " +
+        else "Over radio, ${hopsLabel(pipe.hops)}: sizes that would take more than a minute " +
             "are greyed out. Times are airtime only."
 
     /** "up to 20 KB", plus " · ~2 min" on a slow route. */
@@ -104,9 +104,9 @@ object SendTimeEstimate {
         return "up to $size" + (pipe?.let { " · " + label(seconds(b, it)) } ?: "")
     }
 
-    /** "~4 min over LoRa, 3 hops" when [bytes] would be slow on [pipe],
+    /** "~4 min over radio, 3 hops" when [bytes] would be slow on [pipe],
      *  else null. Shown under a picked attachment; never a refusal. */
     fun slowWarning(bytes: Int, pipe: SendPipe?): String? =
         pipe?.takeIf { isSlow(bytes, it) }
-            ?.let { "${label(seconds(bytes, it))} over LoRa, ${hopsLabel(it.hops)}" }
+            ?.let { "${label(seconds(bytes, it))} over radio, ${hopsLabel(it.hops)}" }
 }

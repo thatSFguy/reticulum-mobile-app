@@ -554,7 +554,7 @@ private fun AddDestinationDialog(
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "Manual entries can't be messaged until an announce arrives carrying the public key. " +
-                            "They appear in the Nodes list with a 'waiting for announce' note.",
+                            "Until then they appear in the Nodes list marked 'source=manual'.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

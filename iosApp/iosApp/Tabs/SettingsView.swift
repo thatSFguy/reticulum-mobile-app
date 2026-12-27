@@ -574,7 +574,7 @@ struct SettingsView: View {
             // @AppStorage so the engine's displayNameProvider closure
             // (set in ReticulumStore.init) reads the same key on the
             // next announce. "Save" persists + triggers an immediate
-            // re-announce so peers don't have to wait for the 5-min
+            // re-announce so peers don't have to wait for the periodic
             // auto-announce. Mirrors the Android Identity → Display
             // name TextField.
             DisplayNameField()
@@ -854,9 +854,9 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
                 Text(
                     stampCost == 0
-                    ? "Advertises a stamp cost in your announce. Senders must burn that much "
-                    + "CPU per message before you'll accept it — the anti-spam mechanism built "
-                    + "into LXMF. Rough sender cost on a phone: Light ≈ 0.03 s, Medium ≈ 0.4 s, "
+                    ? "Advertises a stamp cost in your announce. It asks senders to burn that much "
+                    + "CPU per message — the anti-spam mechanism built into LXMF. Messages "
+                    + "without a stamp are dropped only if you turn on the switch below. Rough sender cost on a phone: Light ≈ 0.03 s, Medium ≈ 0.4 s, "
                     + "Heavy ≈ 7 s. Off means every sender is accepted (default)."
                     : "Advertising stamp_cost=\(stampCost). Takes effect for a sender once your "
                     + "next announce reaches them. Senders that don't implement stamps (and "
@@ -1216,7 +1216,7 @@ private struct PropagationNodePicker: View {
         Section {
             row(
                 title: "Automatic",
-                subtitle: "Closest by hops, with up to 5 fallbacks",
+                subtitle: "Closest by hops, tries up to 5 nodes",
                 selected: selectedHash.isEmpty
             ) {
                 selectedHash = ""
