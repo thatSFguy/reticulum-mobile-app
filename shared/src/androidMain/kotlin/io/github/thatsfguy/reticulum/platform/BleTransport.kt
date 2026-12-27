@@ -66,6 +66,12 @@ class BleTransport(
     private var rxChar: BluetoothGattCharacteristic? = null
     private var negotiatedMtu: Int = 23 // ATT minimum
 
+    /** The `status` Android gave for the last disconnect, or null when
+     *  none was reported (never disconnected, or closed from our side
+     *  without a callback). See `bleDisconnectMeaning` for the codes. */
+    @Volatile
+    var lastDisconnectStatus: Int? = null
+        private set
 
     private val writeLock = Mutex()
 
@@ -89,6 +95,9 @@ class BleTransport(
                     g.discoverServices()
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    // Before _state changes, so whoever is collecting
+                    // the state reads the reason for this very drop.
+                    lastDisconnectStatus = status
                     _state.value = TransportState.Disconnected
                     // Fail whatever step of connect() is waiting. Before,
                     // this resumed a continuation nothing ever set, so a

@@ -46,6 +46,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -426,15 +427,28 @@ class ReticulumService : Service() {
                     preferences.addLastTransportKind(ConnectionMemory.KIND_BLE)
                     refreshNotification()
                     delayMs = 1_000L
+                    val connectedAt = android.os.SystemClock.elapsedRealtime()
                     // Wait for transport to disconnect, then loop.
-                    transport.state.collect { st ->
-                        if (st == io.github.thatsfguy.reticulum.transport.TransportState.Disconnected ||
-                            st == io.github.thatsfguy.reticulum.transport.TransportState.Error) {
-                            throw IllegalStateException("BLE transport ended: $st")
-                        }
+                    val ended = transport.state.first { st ->
+                        st == io.github.thatsfguy.reticulum.transport.TransportState.Disconnected ||
+                            st == io.github.thatsfguy.reticulum.transport.TransportState.Error
                     }
+                    throw BleConnectionLost(
+                        ended,
+                        transport.lastDisconnectStatus,
+                        android.os.SystemClock.elapsedRealtime() - connectedAt,
+                    )
                 } catch (t: Throwable) {
-                    engine.logExternal("transport error (BLE): ${t::class.simpleName}: ${t.message}")
+                    // An established connection that dropped is an
+                    // ordinary event, not a fault in the app: say why
+                    // and how long it lasted, without an exception name.
+                    engine.logExternal(
+                        if (t is BleConnectionLost) {
+                            io.github.thatsfguy.reticulum.transport.bleConnectionLostLine(t.status, t.durationMs)
+                        } else {
+                            "transport error (BLE): ${t::class.simpleName}: ${t.message}"
+                        },
+                    )
                     // Identity guard: only detach/remove if the
                     // registered transport is still THIS supervisor's
                     // — without this, a cancelled supervisor whose
@@ -1529,3 +1543,11 @@ class ReticulumService : Service() {
         }
     }
 }
+
+/** An established BLE connection ended. [status] is what Android
+ *  reported for the disconnect (null when it reported nothing). */
+private class BleConnectionLost(
+    state: io.github.thatsfguy.reticulum.transport.TransportState,
+    val status: Int?,
+    val durationMs: Long,
+) : IllegalStateException("BLE transport ended: $state")
