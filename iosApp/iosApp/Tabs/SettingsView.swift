@@ -599,7 +599,7 @@ struct SettingsView: View {
             } label: { Label("Reset identity…", systemImage: "arrow.counterclockwise") }
                 .buttonStyle(.bordered)
 
-            Text("An announce is sent automatically every 5 minutes while connected. Share your QR card so peers can add you without typing the 32-character hash.")
+            Text("An announce is sent automatically while connected: every 10 minutes over a radio, every 60 minutes over an internet hub. Share your QR card so peers can add you without typing the 32-character hash.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

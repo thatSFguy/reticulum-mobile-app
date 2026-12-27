@@ -1156,7 +1156,7 @@ fun SettingsScreen(
                 )
             }
             Text(
-                "An announce is sent automatically every 5 minutes while connected.",
+                "An announce is sent automatically while connected: every 10 minutes over a radio, every 60 minutes over an internet hub.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
