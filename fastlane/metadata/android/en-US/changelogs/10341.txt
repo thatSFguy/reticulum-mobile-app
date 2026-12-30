@@ -1,0 +1,1 @@
+• After a contact restarts their device or app, the next message to them no longer arrives minutes late. When a message gets no receipt, the app now opens a new connection to the contact for the retry, instead of trying again on one the contact has forgotten.
