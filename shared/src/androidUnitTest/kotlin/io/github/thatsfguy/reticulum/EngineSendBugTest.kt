@@ -547,6 +547,76 @@ class EngineSendBugTest {
         drainTestScope(engine)
     }
 
+    /**
+     * flows/lxmf-outbound-retry.md "Per-message state machine": a link
+     * packet whose proof times out tears its link down, and the next
+     * attempt builds a new one. A peer that restarted has forgotten the
+     * link and Reticulum has no "unknown link" reply, so a retry on the
+     * old link can never be answered (issue #75: four tries on a link
+     * the peer no longer knew, three minutes late).
+     */
+    @Test fun `a link whose data goes unproven is closed and the retry opens a new link`() = runTest {
+        val (engine, repos) = newEngine()
+        val transport = FakeTransport()
+        engine.attach(transport, ReticulumEngine.TransportKind.Tcp)
+        val bob = Identity(TestVectors.crypto).also { it.generate() }
+        val bobHex = seedKnownDestination(repos, bob)
+        engine.forTest_setDestAffinity(bobHex, ReticulumEngine.TransportKind.Tcp)
+        val logs = mutableListOf<String>()
+        val collector = launch {
+            engine.events.collect { if (it is ReticulumEngine.EngineEvent.Log) logs += "${testScheduler.currentTime / 1000}s ${it.line}" }
+        }
+        testScheduler.runCurrent()
+
+        fun sent() = transport.sentPackets.toList().mapNotNull { parsePacket(it) }
+        fun linkRequests() = sent().filter { it.packetType == PACKET_LINKREQ && it.destHash.toHex() == bobHex }
+
+        val send = async { engine.sendMessage(bobHex, "are you still there") }
+
+        // Bob answers the first link request, then "restarts": he never
+        // proves the DATA and never answers anything on that link again.
+        var firstLinkId: ByteArray? = null
+        var elapsed = 0
+        while (firstLinkId == null && elapsed < 60) {
+            testScheduler.advanceTimeBy(1_000); testScheduler.runCurrent(); elapsed++
+            val req = linkRequests().firstOrNull() ?: continue
+            val (bobLink, proofData) = io.github.thatsfguy.reticulum.link.Link.validateRequest(
+                req, bob, TestVectors.crypto, requiredLinkCost = 0.0,
+                maxMtu = io.github.thatsfguy.reticulum.link.LINK_DEFAULT_MTU,
+            )
+            firstLinkId = bobLink.linkId!!
+            transport.inject(io.github.thatsfguy.reticulum.protocol.buildPacket(
+                destType = io.github.thatsfguy.reticulum.protocol.DEST_LINK,
+                packetType = io.github.thatsfguy.reticulum.protocol.PACKET_PROOF,
+                destHash = firstLinkId,
+                context = io.github.thatsfguy.reticulum.protocol.CTX_LRPROOF,
+                payload = proofData,
+            ))
+        }
+        assertNotNull(firstLinkId, "the send must have asked for a link; logs:\n" + logs.joinToString("\n"))
+        val linkHex = firstLinkId.toHex()
+        fun onFirstLink(context: Int) = sent().count {
+            it.destType == io.github.thatsfguy.reticulum.protocol.DEST_LINK &&
+                it.packetType == io.github.thatsfguy.reticulum.protocol.PACKET_DATA &&
+                it.destHash.toHex() == linkHex && it.context == context
+        }
+
+        // Long enough for the proof timeout, the wait, and a second try.
+        testScheduler.advanceTimeBy(90_000); testScheduler.runCurrent()
+
+        val trace = "; logs:\n" + logs.joinToString("\n")
+        assertEquals(1, onFirstLink(io.github.thatsfguy.reticulum.protocol.CTX_NONE),
+            "the message goes once on the link that never proved it, not again" + trace)
+        assertEquals(1, onFirstLink(io.github.thatsfguy.reticulum.protocol.CTX_LINKCLOSE),
+            "the unanswered link is closed" + trace)
+        assertTrue(linkRequests().size >= 2, "the retry opens a new link" + trace)
+
+        collector.cancel()
+        send.cancel()
+        transport.disconnect()
+        drainTestScope(engine)
+    }
+
     /** The other half of the slow-path rule: an earlier unfinished
      *  message to the SAME destination still holds a later one, so a
      *  contact's messages keep their order. */
@@ -633,8 +703,8 @@ class EngineSendBugTest {
     }
 
     /** Generate Bob and seed his destination row. Returns his destHash hex. */
-    private suspend fun seedKnownDestination(repos: TestRepos): String {
-        val bob = Identity(TestVectors.crypto).also { it.generate() }
+    private suspend fun seedKnownDestination(repos: TestRepos, known: Identity? = null): String {
+        val bob = known ?: Identity(TestVectors.crypto).also { it.generate() }
         val bobDest = computeDestinationHash(TestVectors.crypto, "lxmf.delivery", bob.hash!!)
         repos.dest.upsertFromAnnounce(StoredDestination(
             hash = bobDest.toHex(),
@@ -1090,6 +1160,11 @@ internal class FakeTransport : Transport {
     }
     override suspend fun send(packet: ByteArray) {
         sentPackets.add(packet)
+    }
+
+    /** Hand the engine a packet as if it had arrived on this transport. */
+    fun inject(packet: ByteArray) {
+        _incoming.trySend(IncomingPacket(packet))
     }
 }
 

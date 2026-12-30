@@ -5000,12 +5000,8 @@ class ReticulumEngine(
                 return false
             }
 
-            // Cache the session NOW, not only after a delivered message:
-            // if the data-proof below times out but the link is still
-            // ACTIVE, the next attempt must resend on this proven link
-            // (one packet) instead of burning a fresh ~25s handshake —
-            // on a slow radio link, re-establish retries congest the
-            // channel and starve attempts 2+.
+            // Cache the session as soon as it is up, so a follow-up
+            // message can reuse it once this one is delivered.
             sessionsLock.withLock {
                 lxmfLinks[dest.hash] = LxmfLink(session, session.link.linkId!!.toHex())
             }
@@ -5037,25 +5033,16 @@ class ReticulumEngine(
             // covers multi-fragment data out + proof back + node queueing;
             // floored at 30s (a warm link can report an unrepresentative
             // sub-second rtt) and capped at the hop-scaled patience.
-            // A miss is cheap now — the retry resends one packet on the
-            // still-ACTIVE link.
-            // A reused link that had been quiet for over a keepalive
-            // interval before this send has no recent evidence the peer
-            // still holds it. If the proof then times out too, treat it
-            // as dead rather than retrying on it (issue #69).
+            // A miss costs the link: see the teardown after the send.
             // The transmission is the slow-path "in flight" window
             // (SENDING upstream): one message at a time across slow
             // destinations, and only for as long as it is on the air.
-            var sendStartedAt = 0L
-            var quietBeforeSend = false
             if (slowPathTicket != null && slowPathGate.isLocked) {
                 sendStatus(msgId, "waiting for another message to finish")
             }
             suspend fun transmit(): Boolean {
                 sendStatus(msgId, "sending${trySuffix(attempt, maxAttempts)}")
-                sendStartedAt = nowMs()
                 session.lastReceipt = null
-                quietBeforeSend = session.inboundIdleMs(sendStartedAt) > session.keepaliveIntervalMs()
 
                 val effectiveDataTimeout = run {
                     val rttMs = (session.link.rttSeconds * 1000).toLong()
@@ -5098,34 +5085,26 @@ class ReticulumEngine(
                 return true
             }
 
-            // Data-proof timed out. If the link is still ACTIVE the far
-            // side proved it recently — odds are the data or its proof
-            // was lost to collision, so keep the link cached and let the
-            // next attempt resend on it. Only a dead link forces a fresh
-            // establishment. A link that was already quiet before the
-            // send, and that stayed silent through the whole attempt,
-            // gets no such benefit of the doubt.
-            val heardDuringSend = session.inboundIdleMs() < nowMs() - sendStartedAt
-            if (quietBeforeSend && !heardDuringSend) {
-                session.markDead(
-                    "link quiet ${session.inboundIdleMs() / 1000}s and DATA unproven — " +
-                        "treating as dead"
-                )
+            // The transfer failed: no proof for the DATA packet, or a
+            // Resource that did not complete. flows/lxmf-outbound-retry.md
+            // "Per-message state machine" (`LXMF/LXMessage.py`
+            // `__link_packet_timed_out` / `__resource_concluded`): upstream
+            // tears the link down and the next attempt asks for the path
+            // again and builds a new one. An ACTIVE state says nothing
+            // about the peer: one that restarted has forgotten the link,
+            // Reticulum has no "unknown link" reply, and every retry on it
+            // goes unanswered (issue #75: four tries, three minutes late,
+            // on a link that had carried a message minutes before).
+            session.markDead("no receipt for msg #$msgId — closing the link")
+            sessionsLock.withLock {
+                if (lxmfLinks[dest.hash]?.session === session) lxmfLinks.remove(dest.hash)
             }
-            val stillActive =
-                session.link.state == io.github.thatsfguy.reticulum.link.LinkState.ACTIVE &&
-                    linkKinds[session.link.linkId!!.toHex()]?.let { k -> transports[k] != null } == true
-            if (!stillActive) {
-                sessionsLock.withLock { lxmfLinks.remove(dest.hash) }
-                // An active link died: upstream asks for the path again.
-                linkDied = true
-            }
+            linkDied = true
             if (attempt < maxAttempts) {
                 val waitMs = lxmfDeliveryWaitMs(roundTripFor(dest.hash))
                 _events.tryEmit(EngineEvent.Log(
                     "msg #$msgId: link DATA proof timeout (attempt $attempt/$maxAttempts) — " +
-                        (if (stillActive) "retrying on the active link" else "re-establishing") +
-                        " in ${waitMs / 1000}s"
+                        "opening a new link in ${waitMs / 1000}s"
                 ))
                 sendStatus(msgId, "no receipt · trying again soon")
                 delay(waitMs)
