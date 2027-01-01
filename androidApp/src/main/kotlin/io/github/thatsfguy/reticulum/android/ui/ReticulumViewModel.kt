@@ -1203,10 +1203,12 @@ class ReticulumViewModel : ViewModel() {
         return runCatching { svc.repos.nomadPageCache.get(destinationHash, path) }.getOrNull()
     }
 
-    fun clearNomadPageCache(destinationHash: String, path: String, onDone: () -> Unit = {}) {
+    /** Remove every cached page of one Nomad node, so it leaves the
+     *  Cached list. */
+    fun clearNomadCacheForNode(destinationHash: String, onDone: () -> Unit = {}) {
         val svc = _service.value ?: run { onDone(); return }
         viewModelScope.launch {
-            runCatching { svc.repos.nomadPageCache.clear(destinationHash, path) }
+            runCatching { svc.repos.nomadPageCache.clearAllForDest(destinationHash) }
             onDone()
         }
     }

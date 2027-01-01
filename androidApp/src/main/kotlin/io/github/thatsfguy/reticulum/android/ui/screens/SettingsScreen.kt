@@ -140,6 +140,9 @@ fun SettingsScreen(
     var showResetConfirm by remember { mutableStateOf(false) }
     // null = the Settings index; non-null = a drilled-in sub-screen.
     var route by remember { mutableStateOf<SettingsRoute?>(null) }
+    // The system back button leaves a sub-screen for the Settings index,
+    // like the header's back arrow (issue #77).
+    androidx.activity.compose.BackHandler(enabled = route != null) { route = null }
     val anyConnected = connections.any { it.transport == TransportState.Connected }
 
     Column(

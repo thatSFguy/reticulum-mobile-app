@@ -664,10 +664,10 @@ fun NomadScreen(viewModel: ReticulumViewModel) {
             },
             onReload = { reloadKey++ },
             onClearCache = {
-                viewModel.clearNomadPageCache(current.hash, currentPath) {
-                    cacheInfo = null
-                    reloadKey++
-                }
+                // Every cached page of this node, and no reload: fetching
+                // the page again would cache it again and leave the node
+                // in the Cached list (issue #78).
+                viewModel.clearNomadCacheForNode(current.hash) { cacheInfo = null }
             },
             onBack = { navigateBack() },
             canGoForward = forwardStack.isNotEmpty(),
@@ -1399,7 +1399,7 @@ private fun NomadNavBar(
                     onClick = { menuOpen = false; onShare() },
                 )
                 DropdownMenuItem(
-                    text = { Text("Clear cached copy") },
+                    text = { Text("Clear cached pages") },
                     enabled = canClearCache,
                     leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = muted) },
                     onClick = { menuOpen = false; onClearCache() },
