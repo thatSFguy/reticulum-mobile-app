@@ -783,11 +783,12 @@ class ReticulumViewModel : ViewModel() {
     }
 
     /** Delete a single message locally (issue #23). Local-only — does not
-     *  unsend or notify the peer. */
+     *  unsend or notify the peer. A message still being sent has its
+     *  send cancelled. */
     fun deleteMessage(id: Long) {
         val svc = _service.value ?: return
         viewModelScope.launch {
-            runCatching { svc.repos.messages.deleteById(id) }
+            runCatching { svc.deleteMessage(id) }
                 .onFailure { _logLines.update { lines -> (lines + "delete fail: ${it.message}").takeLast(500) } }
         }
     }

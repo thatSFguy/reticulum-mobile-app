@@ -998,6 +998,9 @@ class ReticulumService : Service() {
         engine.deleteMessagesForDestination(hashHex)
             .also { ReticulumDatabase.refreshBackup(this) }
 
+    /** Delete one message, cancelling its send if it is still going. */
+    suspend fun deleteMessage(id: Long) = engine.deleteMessage(id)
+
     suspend fun syncPropagation(hashHex: String): ReticulumEngine.PropagationSyncResult =
         engine.syncPropagation(hashHex)
 

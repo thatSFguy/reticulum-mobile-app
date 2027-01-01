@@ -1394,9 +1394,10 @@ final class ReticulumStore: ObservableObject {
     }
 
     /// Delete a single message locally (iOS parity with Android #23).
-    /// Local-only — does not unsend or notify the peer.
+    /// Local-only — does not unsend or notify the peer. A message still
+    /// being sent has its send cancelled.
     func deleteMessage(_ msg: StoredMessage) {
-        Task { try? await repos.messages.deleteById(id: msg.id) }
+        Task { try? await engine.deleteMessage(id: msg.id) }
     }
 
     // Per-conversation unsent draft text (#23). In-memory — survives

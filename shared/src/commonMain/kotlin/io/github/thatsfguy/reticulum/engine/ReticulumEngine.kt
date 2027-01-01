@@ -43,10 +43,17 @@ import io.github.thatsfguy.reticulum.transport.Transport
 import io.github.thatsfguy.reticulum.transport.hexToBytes
 import io.github.thatsfguy.reticulum.transport.TransportState
 import io.github.thatsfguy.reticulum.transport.toHex
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1890,6 +1897,7 @@ class ReticulumEngine(
         // be cleaned up after the rows go (docs/ATTACHMENT-STORE.md
         // §3.7) — a row delete alone would orphan the off-row files.
         val doomed = runCatching { messageRepo.getForContact(hashHex) }.getOrDefault(emptyList())
+        doomed.forEach { cancelSend(it.id) }
         runCatching { messageRepo.deleteForContact(hashHex) }
             .onFailure { _events.tryEmit(EngineEvent.Log("delete messages failed: ${it.message}")) }
         deleteAttachmentsFor(doomed)
@@ -1905,10 +1913,66 @@ class ReticulumEngine(
     @Throws(Exception::class)
     suspend fun deleteMessagesForDestination(hashHex: String) {
         val doomed = runCatching { messageRepo.getForContact(hashHex) }.getOrDefault(emptyList())
+        doomed.forEach { cancelSend(it.id) }
         runCatching { messageRepo.deleteForContact(hashHex) }
             .onFailure { _events.tryEmit(EngineEvent.Log("clear messages failed: ${it.message}")) }
         deleteAttachmentsFor(doomed)
         _events.tryEmit(EngineEvent.Log("cleared messages for: $hashHex"))
+    }
+
+    /**
+     * Delete one message. Local only: nothing is sent to the peer, and a
+     * message already on the air cannot be recalled. If the message is
+     * still being sent, the send is cancelled first, so it stops using
+     * the connection and stops holding back later messages (the
+     * slow-path gates).
+     */
+    @Throws(Exception::class)
+    suspend fun deleteMessage(id: Long) {
+        val row = runCatching { messageRepo.getById(id) }.getOrNull()
+        if (cancelSend(id)) _events.tryEmit(EngineEvent.Log("msg #$id: deleted while sending — send cancelled"))
+        messageRepo.deleteById(id)
+        row?.let { deleteAttachmentsFor(listOf(it)) }
+        sendStatus(id, null)
+    }
+
+    /** Sends in progress, by message row id, so deleting a message can
+     *  stop its send. See [cancellableSend]. */
+    private val sendJobs = mutableMapOf<Long, Job>()
+    private val sendJobsLock = Mutex()
+
+    /** Cancel the send of message [msgId], if one is running. */
+    private suspend fun cancelSend(msgId: Long): Boolean {
+        val job = sendJobsLock.withLock { sendJobs.remove(msgId) } ?: return false
+        job.cancel()
+        return true
+    }
+
+    private suspend fun registerSend(msgId: Long, job: Job) =
+        sendJobsLock.withLock { sendJobs[msgId] = job }
+
+    private suspend fun unregisterSend(msgId: Long, job: Job) = withContext(NonCancellable) {
+        sendJobsLock.withLock { if (sendJobs[msgId] === job) sendJobs.remove(msgId) }
+    }
+
+    /**
+     * Run [block], the send of message [msgId], so that [cancelSend] can
+     * stop it without cancelling the caller. Returns normally when the
+     * send was cancelled that way; a cancelled caller still cancels.
+     */
+    private suspend fun cancellableSend(msgId: Long, block: suspend () -> Unit) = coroutineScope {
+        // LAZY, so the job is registered before it can run.
+        val job = async(start = CoroutineStart.LAZY) { block() }
+        registerSend(msgId, job)
+        try {
+            job.await()
+        } catch (e: CancellationException) {
+            // The caller's own cancellation goes on up; ours ends here.
+            currentCoroutineContext().ensureActive()
+        } finally {
+            job.cancel()
+            unregisterSend(msgId, job)
+        }
     }
 
     /** Public hook for transport-layer code to emit lines into the
@@ -4273,13 +4337,21 @@ class ReticulumEngine(
     ): Long {
         val roundTrip = roundTripFor(dest.hash)
         if (!LxmfRetrySchedule.isSlow(roundTrip)) {
-            return sendExistingMessageNow(msgId, dest, content, title, id, ourDest, imageBytes, fileAttachment, audio, null)
+            cancellableSend(msgId) {
+                sendExistingMessageNow(msgId, dest, content, title, id, ourDest, imageBytes, fileAttachment, audio, null)
+            }
+            return msgId
         }
         val destGate = slowDestGate(dest.hash)
+        // Call with destGate held. The release sits outside the
+        // cancellable part, so a cancelled send still frees the gate.
         suspend fun gated(): Long {
             val ticket = SlowPathTicket(destGate)
             try {
-                return sendExistingMessageNow(msgId, dest, content, title, id, ourDest, imageBytes, fileAttachment, audio, ticket)
+                cancellableSend(msgId) {
+                    sendExistingMessageNow(msgId, dest, content, title, id, ourDest, imageBytes, fileAttachment, audio, ticket)
+                }
+                return msgId
             } finally {
                 if (!ticket.handedOff) ticket.release()
             }
@@ -4293,7 +4365,9 @@ class ReticulumEngine(
             "msg #$msgId: held — an earlier message to this destination is still in progress (round trip ${roundTrip.toInt()} s)"
         ))
         sendStatus(msgId, "waiting for the previous message")
-        scope.launch {
+        // Registered while it waits, so deleting a held message takes
+        // it out of the line instead of sending it later.
+        val held = scope.launch(start = CoroutineStart.LAZY) {
             destGate.lock()
             runCatching { gated() }.onFailure {
                 if (it is kotlinx.coroutines.CancellationException) throw it
@@ -4301,6 +4375,9 @@ class ReticulumEngine(
                 messageRepo.updateState(msgId, state = "failed", lastAttempt = nowMs(), lastError = it.message ?: "send error")
             }
         }
+        registerSend(msgId, held)
+        held.invokeOnCompletion { scope.launch { unregisterSend(msgId, held) } }
+        held.start()
         return msgId
     }
 
@@ -4454,6 +4531,7 @@ class ReticulumEngine(
                 extraFields = replyFields,
             )
         }.onFailure {
+            currentCoroutineContext().ensureActive()
             _events.tryEmit(EngineEvent.Log(
                 "msg #$msgId: link delivery threw (${it::class.simpleName}: ${it.message}) — falling back to opportunistic"
             ))
@@ -5072,6 +5150,19 @@ class ReticulumEngine(
                         session.sendDataAndAwaitProof(linkBody, effectiveDataTimeout)
                     }
                 }.onFailure {
+                    if (!currentCoroutineContext().isActive) {
+                        // Cancelled mid-transfer (the message was
+                        // deleted). A Resource is pulled by the peer, so
+                        // close the link to stop serving it; a single
+                        // DATA packet is already out and the link stays.
+                        if (asResource) withContext(NonCancellable) {
+                            session.markDead("msg #$msgId cancelled mid-transfer — closing the link")
+                            sessionsLock.withLock {
+                                if (lxmfLinks[dest.hash]?.session === session) lxmfLinks.remove(dest.hash)
+                            }
+                        }
+                        throw it
+                    }
                     _events.tryEmit(EngineEvent.Log("msg #$msgId: link $sendDesc send threw: ${it.message}"))
                 }.getOrDefault(false)
             }
@@ -5218,6 +5309,8 @@ class ReticulumEngine(
             }
         }
     }.onFailure {
+        // A cancelled send (deleted message) stops here; a timeout does not.
+        currentCoroutineContext().ensureActive()
         _events.tryEmit(EngineEvent.Log(
             "msg #$msgId: link establishment threw (${it::class.simpleName}: ${it.message})"
         ))

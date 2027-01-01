@@ -651,6 +651,78 @@ class EngineSendBugTest {
         drainTestScope(engine)
     }
 
+    @Test fun `deleting a message being sent cancels it and lets the held one go`() = runTest {
+        val (engine, repos) = newEngine()
+        val transport = FakeTransport()
+        engine.attach(transport, ReticulumEngine.TransportKind.Ble)
+        awaitFirstAnnounce(transport)
+        val bob = seedKnownDestination(repos)
+        engine.forTest_setDestAffinity(bob, ReticulumEngine.TransportKind.Ble)
+        val statuses = mutableListOf<ReticulumEngine.EngineEvent.SendStatus>()
+        val collector = launch {
+            engine.events.collect { if (it is ReticulumEngine.EngineEvent.SendStatus) statuses += it }
+        }
+        testScheduler.runCurrent()
+
+        val first = async { engine.sendMessage(bob, "one") }
+        testScheduler.advanceTimeBy(5_000); testScheduler.runCurrent()
+        val firstId = repos.msg.getForContact(bob).single().id
+        val secondId = engine.sendMessage(bob, "two")
+        testScheduler.runCurrent()
+        assertEquals("waiting for the previous message", statuses.last { it.messageId == secondId }.label)
+
+        engine.deleteMessage(firstId)
+        testScheduler.runCurrent()
+
+        assertTrue(first.isCompleted, "the deleted message's send ended at once, not after its retries")
+        assertEquals(firstId, first.await(), "and ended without cancelling its caller")
+        assertTrue(repos.msg.getById(firstId) == null)
+        val after = statuses.last { it.messageId == secondId }.label
+        assertTrue(after != "waiting for the previous message",
+            "the held message starts as soon as the one ahead of it is deleted (was: $after)")
+        val firstLabels = statuses.count { it.messageId == firstId }
+        testScheduler.advanceTimeBy(120_000); testScheduler.runCurrent()
+        assertEquals(firstLabels, statuses.count { it.messageId == firstId },
+            "nothing more happens for the deleted message")
+
+        collector.cancel()
+        engine.deleteMessage(secondId)
+        transport.disconnect()
+        drainTestScope(engine)
+    }
+
+    @Test fun `deleting a held message takes it out of the line`() = runTest {
+        val (engine, repos) = newEngine()
+        val transport = FakeTransport()
+        engine.attach(transport, ReticulumEngine.TransportKind.Ble)
+        awaitFirstAnnounce(transport)
+        val bob = seedKnownDestination(repos)
+        engine.forTest_setDestAffinity(bob, ReticulumEngine.TransportKind.Ble)
+        val statuses = mutableListOf<ReticulumEngine.EngineEvent.SendStatus>()
+        val collector = launch {
+            engine.events.collect { if (it is ReticulumEngine.EngineEvent.SendStatus) statuses += it }
+        }
+        testScheduler.runCurrent()
+
+        val first = async { engine.sendMessage(bob, "one") }
+        testScheduler.advanceTimeBy(5_000); testScheduler.runCurrent()
+        val firstId = repos.msg.getForContact(bob).single().id
+        val secondId = engine.sendMessage(bob, "two")
+        testScheduler.runCurrent()
+
+        engine.deleteMessage(secondId)
+        val secondLabels = statuses.count { it.messageId == secondId && it.label != null }
+        engine.deleteMessage(firstId)
+        testScheduler.advanceTimeBy(120_000); testScheduler.runCurrent()
+        assertEquals(secondLabels, statuses.count { it.messageId == secondId && it.label != null },
+            "a deleted held message is never sent, even once the line clears")
+
+        collector.cancel()
+        first.cancel()
+        transport.disconnect()
+        drainTestScope(engine)
+    }
+
     @Test fun `page fetch link request uses the route the path request just refreshed`() = runTest {
         assertLinkRequestUsesRefreshedRoute { engine, hash ->
             engine.fetchNomadPage(hash, proofTimeoutMs = 1_000L, responseTimeoutMs = 1_000L)
