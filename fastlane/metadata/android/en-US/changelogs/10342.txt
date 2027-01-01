@@ -1,0 +1,5 @@
+• Deleting a message that is still sending now cancels the send. Messages queued behind it start at once, instead of staying on "waiting for the previous message".
+• Deleting a message that is waiting in the queue removes it from the queue, so it is never sent.
+• A stalled image, file or voice clip transfer now gives up on time. It could wait up to twice as long as intended.
+• The Android back button inside a Settings page now returns to the Settings list.
+• Nomad: "Clear cached pages" removes every cached page of the node, so the node leaves the Cached list.
