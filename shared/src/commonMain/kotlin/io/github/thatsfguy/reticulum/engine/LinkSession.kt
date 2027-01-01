@@ -77,6 +77,8 @@ internal class LinkClosedException(reason: String) : Exception(reason)
 /** SPEC §6.7.2 STALE → CLOSED grace: any inbound link packet within
  *  this window returns a stale link to ACTIVE. */
 private const val STALE_GRACE_MS = 5_000L
+/** How often an idle wait looks for activity (see awaitWithIdleWindow). */
+private const val IDLE_CHECK_STEP_MS = 1_000L
 
 /**
  * Initiator-side driver for a single Reticulum Link, plus the simple
@@ -586,8 +588,14 @@ class LinkSession internal constructor(
         }
     }
 
-    /** Await [d], failing only after a whole [windowMs] passes with no
-     *  change in [activity] (and [keepWaiting] false). Null on give-up. */
+    /** Await [d], giving up once [windowMs] has passed since the last
+     *  change in [activity] (and [keepWaiting] is false). Null on give-up.
+     *
+     *  The idle time is counted in short steps and restarts at each
+     *  change. Checking only at the end of a whole window let a transfer
+     *  that stopped early in one window wait out the rest of it plus
+     *  another full one: close to twice the limit, about 46 minutes for a
+     *  23-minute window on a 13.7 s link. */
     private suspend fun <T : Any> awaitWithIdleWindow(
         d: CompletableDeferred<T>,
         windowMs: Long,
@@ -595,12 +603,21 @@ class LinkSession internal constructor(
         keepWaiting: () -> Boolean,
     ): T? {
         var last = activity()
+        var idleMs = 0L
         while (true) {
-            val r = withTimeoutOrNull(windowMs) { d.await() }
+            val step = minOf(IDLE_CHECK_STEP_MS, windowMs - idleMs).coerceAtLeast(1L)
+            val r = withTimeoutOrNull(step) { d.await() }
             if (r != null) return r
             val now = activity()
-            if (now == last && !keepWaiting()) return null
-            last = now
+            if (now != last) {
+                last = now
+                idleMs = 0L
+                continue
+            }
+            idleMs += step
+            if (idleMs < windowMs) continue
+            if (!keepWaiting()) return null
+            idleMs = 0L
         }
     }
 

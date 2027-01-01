@@ -470,10 +470,15 @@ class LinkSessionTest {
             assertFalse(send.isCompleted, "cancelled at slot $slot while parts were still being requested")
         }
 
-        // The receiver goes quiet: a whole idle window later the send ends.
-        testScheduler.advanceTimeBy(25_000)
+        // The receiver goes quiet. The last request was 8 s ago, so the
+        // send ends once 10 s have passed since it, not a whole further
+        // window on top of the one it arrived in.
+        testScheduler.advanceTimeBy(1_000)
         testScheduler.runCurrent()
-        assertTrue(send.isCompleted, "a whole idle window with no request must end the send")
+        assertFalse(send.isCompleted, "9 s after the last request is still inside the idle window")
+        testScheduler.advanceTimeBy(3_000)
+        testScheduler.runCurrent()
+        assertTrue(send.isCompleted, "the send must end 10 s after the last request")
         assertEquals(false, send.await())
     }
 
